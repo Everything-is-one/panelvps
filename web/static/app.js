@@ -189,7 +189,7 @@ function bar(percent) {
   return box;
 }
 
-// 分段进度条：内存要同时标出「实际占用」和「可回收缓存」，
+// 分段进度条：内存要同时标出「已用」和「可回收缓存」，
 // 剩下没画的宽度就是空闲。各段按占总量百分比给宽度，累计超过 100 的部分截掉。
 function barStack(segs) {
   const box = el("div", { class: "bar stacked" });
@@ -238,7 +238,7 @@ function statCard(key, value, desc, percent, topKind) {
 // fixed 而不是 absolute，卡片所在容器有 overflow 时会把它裁掉。
 const TOP_LABEL = { cpu: "CPU 占用", mem: "内存占用", disk: "磁盘占用" };
 const topCache = new Map();
-// 最近一次的资源快照。内存浮层要用它把「实际占用」拆开讲，
+// 最近一次的资源快照。内存浮层要用它把「已用」拆开讲，
 // 而排行接口只回进程列表，构成部分来自 /system/stat。
 let memSnap = null;
 let topTipEl = null;
@@ -361,27 +361,31 @@ function topTipBody(kind, data) {
     "PID " + it.pid + " · 内存 " + fmtBytes(it.rss)));
 }
 
-// 内存构成：把「实际占用」再往下拆一层。
+// 内存构成：把「已用」再往下拆一层。
 //
-// 起因是一个必然会问的问题：卡片写「实际 137 MB」，往下看前 5 名进程只有
-// 76 MB，剩下的 60 MB 去哪了？答案分散在四个地方——另外几十个小进程、
-// 内核自己（slab / 页表 / 内核栈）、tmpfs、以及少数没被单独统计的内核分配。
-// 它们都不属于「进程排行」，但不写出来，这个数就永远像凭空冒出来的。
+// 起因是一个必然会问的问题：卡片写「已用 291 MB」，往下看前 5 名进程只有
+// 76 MB，剩下的去哪了？答案分散在四个地方——另外几十个小进程、内核自己
+// （slab / 页表 / 内核栈）、tmpfs、以及「冷缓存」：缓存里内核认为不一定
+// 收得回的那块。它们都不属于「进程排行」，但不写出来，这个数就永远像
+// 凭空冒出来的。
 //
-// 页缓存不在这里：「实际占用」按 htop / free 的 used 口径，本来就不含它。
+// 「已用」与 free 的 used 同口径（总量 - 可用），所以冷缓存会出现这里；
+// 它是 free 比 htop 多报的那 150MB 的来源，单列出来才解释得清。
 function memPartsBlock(s) {
   const p = s.mem_parts;
   const used = numv(s.mem_used);
-  // 颜色只用一个强调色 + 三档灰：面板的约束是单调色系，
-  // 四块彩色会把「实际占用」这个主次关系冲淡。
+  // 颜色只用一个强调色 + 四档灰：面板的约束是单调色系，
+  // 五块彩色会把「已用」这个主次关系冲淡。
   const parts = [
     { key: "anon", name: "进程匿名", v: numv(p.anon), color: "var(--accent)",
       hint: "堆、栈、Go heap：所有进程加总，不只前 5" },
     { key: "shmem", name: "tmpfs / 共享内存", v: numv(p.shmem), color: "#7d8aa3",
-      hint: "没有 swap 时收不回来，所以算实际占用" },
+      hint: "没有 swap 时收不回来，所以算在已用里" },
     { key: "kernel", name: "内核", v: numv(p.kernel), color: "#98a3b8",
       hint: "不可回收 slab、内核栈、页表" },
-    { key: "other", name: "其它", v: numv(p.other), color: "#b4bece",
+    { key: "cold", name: "页缓存（未计入可用）", v: numv(p.cold), color: "#a4aebf",
+      hint: "还是页缓存，只是内核按 min(缓存/2, 水位) 判断不一定收得回；free 的 used 把它算成占用" },
+    { key: "other", name: "其它", v: numv(p.other), color: "#c0c8d6",
       hint: "per-cpu、vmalloc、驱动缓冲、预留等没被单独统计的内核分配" },
   ].filter((x) => x.v > 0);
   if (!parts.length) return [];
@@ -401,27 +405,28 @@ function memPartsBlock(s) {
     el("span", { class: "mp-share", text: pct(x.v, used) + "%" }),
   ]));
 
+  // 比对用的三档写在一行：用户拿 free -m 对照时，最容易卡住的就是这几个数。
+  // 只写整 MB：这行要和左边的标题抢宽度，带一位小数会把标题挤成省略号。
+  let sub = "可回收 " + mbRough(s.mem_cache) + " · 空闲 " + mbRough(s.mem_free);
+  const cacheAll = numv(s.mem_cache_all);
+  if (cacheAll > 0) sub += " · 缓存合计 " + mbRough(cacheAll);
+
   const out = [
     el("div", { class: "mp-head" }, [
-      el("span", { text: "实际 " + fmtBytes(used) + " 的构成" }),
-      // 三档的口径写在这里：用户拿 free -m / htop 对照时最容易卡住的就是这个数。
-      // 只写整 MB：这行要和左边的标题抢宽度，带一位小数会把标题挤成省略号。
-      el("span", {
-        class: "mp-sub",
-        text: "可回收 " + mbRough(s.mem_cache) + " · 空闲 " + mbRough(s.mem_free),
-      }),
+      el("span", { text: "已用 " + fmtBytes(used) + " 的构成" }),
+      el("span", { class: "mp-sub", text: sub }),
     ]),
     el("div", { class: "mp-bar" }, segs),
     ...rows,
   ];
 
-  // 「实际」不再等于「还能撑多少」：内核估的可用量比它大，差额是压掉页缓存
-  // 能腾出来的空间。两个数都要给，否则用户会觉得面板在自相矛盾。
+  // 口径必须写明白：面板的「已用」就是 free 的 used，不是 htop 顶部那条。
+  // 两者差的是「冷缓存」——它仍是缓存，但 free 按内核的判断算成了占用。
   const avail = numv(s.mem_available);
-  if (avail > used) {
+  if (avail > 0) {
     out.push(el("div", {
       class: "mp-note",
-      text: "内核估算可用 " + fmtBytes(avail) + "：回收页缓存后还能分出来的量，比上面的「实际」宽松",
+      text: "已用 = 总量 - 内核估算可用（" + fmtBytes(avail) + "），与 free 的 used 一致；可回收的缓存已算在可用里。",
     }));
   }
   return out;
@@ -454,7 +459,7 @@ function memTipBody(data) {
   }
 
   // 前 5 名之外的进程。不写这一行，用户会以为剩余的量都凭空没了。
-  // 但 RSS 之和会重复计入共享库，通常还大于「实际占用」，所以这句提醒必不可少。
+  // 但 RSS 之和会重复计入共享库，通常还大于「已用」，所以这句提醒必不可少。
   const sum = numv(data.proc_rss_sum);
   const count = numv(data.proc_count);
   if (count > items.length && sum > 0) {
@@ -462,10 +467,10 @@ function memTipBody(data) {
     for (const it of items) top += numv(it.rss);
     nodes.push(el("div", {
       class: "top-foot",
-      text: "其余 " + (count - items.length) + " 个进程合计 " + fmtBytes(Math.max(0, sum - top)) + "（RSS 相加、含共享页，比实际占用偏大）",
+      text: "其余 " + (count - items.length) + " 个进程合计 " + fmtBytes(Math.max(0, sum - top)) + "（RSS 相加、含共享页，比已用偏大）",
     }));
   } else {
-    nodes.push(el("div", { class: "top-foot", text: "RSS 会重复计算共享页，不应与上面的实际占用直接相减" }));
+    nodes.push(el("div", { class: "top-foot", text: "RSS 会重复计算共享页，不应与上面的已用直接相减" }));
   }
   return nodes;
 }
@@ -475,7 +480,7 @@ async function showTopTip(card, kind, label) {
   const tip = topTip();
   const rect = card.getBoundingClientRect();
   const isDisk = kind === "disk";
-  // 内存浮层先讲「实际占用怎么来的」，再列进程，所以标题不能写「前 5」。
+  // 内存浮层先讲「已用怎么来的」，再列进程，所以标题不能写「前 5」。
   const title = isDisk ? "占空间最多的目录" : kind === "mem" ? "内存" : (TOP_LABEL[kind] || label) + "前 5";
   tip.replaceChildren(
     el("div", { class: "top-head" }, [
@@ -954,16 +959,16 @@ function tableNoticeRow(text, cols, action) {
   return el("tr", {}, [cell]);
 }
 
-// 内存卡片的明细行：色点 + 「实际占用 / 可回收 / 空闲」三个数。
+// 内存卡片的明细行：色点 + 「已用 / 可回收 / 空闲」三个数。
 //
 // 只写「已用 / 总量」是不够的：内核会把空闲内存大量拿去做页缓存，
 // 于是同一条曲线在升级面板、解压大文件之后会突然抬起来，看着像泄漏。
 // 把可回收的缓存单独标出来，用户才能判断「要不要动手」——
-// 缓存高不用管，实际占用高才要查。
+// 缓存高不用管，已用高才要查。
 //
-// 三档与 htop / free(1) 同口径：实际 = 总量 - 空闲 - 可回收，所以面板上的
-// 数字和 SSH 里看到的一致。曾经用过「总量 - MemAvailable」，同一台机器会
-// 比 htop 多报 150MB（那块是页缓存），对不上账。
+// 口径与 free(1) 完全对齐：已用 = 总量 - MemAvailable，可回收 = 可用 - 空闲，
+// 空闲 = MemFree，三档之和正好是总量。free 的 used 把「冷缓存」算成占用
+// （htop 不算），差额在浮层里单列，不作解释；这也是面板最常被拿来对照的数。
 // 内存水位：决定进度条与图例色点的颜色档位（图例必须跟着条走，
 // 否则会出现「条是红的、图例圆点还是靛蓝」这种自相矛盾的画面）。
 function memLevel(s) {
@@ -981,15 +986,15 @@ function memLegend(s) {
   const item = (cls, text) => el("span", { class: "lg-item" }, [
     el("i", { class: "lg-dot " + cls }), el("span", { text }),
   ]);
-  const items = [item("used " + level, "实际 " + fmtBytes(used))];
-  // 这一档就是 `free` 的 buff/cache（已扣 tmpfs，它没有 swap 收不回来）
+  const items = [item("used " + level, "已用 " + fmtBytes(used))];
+  // 可回收 = 可用 - 空闲：内核认为内存一紧就能丢掉的那部分页缓存
   if (cache > 0) items.push(item("cache", "可回收 " + fmtBytes(cache)));
   items.push(item("free", "空闲 " + fmtBytes(free)));
   items.push(el("span", { class: "lg-total", text: (s.container ? "限额 " : "共 ") + fmtBytes(total) }));
   return el("div", { class: "d legend" }, items);
 }
 
-// 内存进度条的两段：实际占用（按水位变色）+ 可回收缓存（中性灰）。
+// 内存进度条的两段：已用（按水位变色）+ 可回收缓存（中性灰）。
 // 返回数组时 bar() 走分段渲染，剩余部分就是空闲。
 function memBars(s) {
   const total = numv(s.mem_total);
@@ -1001,9 +1006,9 @@ function memBars(s) {
     {
       pct: pct(used, total),
       cls: "used" + (level ? " " + level : ""),
-      title: "实际占用 " + fmtBytes(used) + " / " + fmtBytes(total),
+      title: "已用 " + fmtBytes(used) + " / 共 " + fmtBytes(total) + "（与 free 的 used 一致）",
     },
-    { pct: pct(cache, total), cls: "cache", title: "可回收缓存 " + fmtBytes(cache) + "（内存紧张时会自动回收）" },
+    { pct: pct(cache, total), cls: "cache", title: "可回收缓存 " + fmtBytes(cache) + "（内存吃紧时内核会先丢掉这部分）" },
   ];
 }
 
@@ -1095,7 +1100,7 @@ function renderOverviewView(root) {
       const data = await api("GET", "/api/v1/system/stat");
       if (!alive()) return;
       const s = data.metrics || {};
-      memSnap = s; // 内存浮层用它渲染「实际占用」的构成
+      memSnap = s; // 内存浮层用它渲染「已用」的构成
       loaded = true;
       grid.replaceChildren(
         statCard("CPU", s.cpu_pct ? num(s.cpu_pct).toFixed(1) + "%" : "—",

@@ -30,26 +30,31 @@ type Snapshot struct {
 	Supported  bool    `json:"supported"`
 	PanelRSS   uint64  `json:"panel_rss"`
 	Goroutines int     `json:"goroutines"`
-	// MemCache 是可回收的页缓存与可回收 slab，不计入 MemUsed。
+	// MemCache 是「可回收」的页缓存：被内核算进 MemAvail、内存紧张时
+	// 随时能丢掉的那部分。
 	//
-	// 宿主机口径取 meminfo 的 Buffers + Cached + SReclaimable - Shmem，
-	// 与 free(1) 的 buff/cache、htop 的黄色段一致：这些页在内存紧张时会被
-	// 内核直接丢掉，不算「被谁占住了」。
-	//
-	// cgroup 口径取 memory.stat 的 file 减 shmem。
+	// 宿主机口径取 MemAvailable - MemFree；cgroup 口径取
+	// memory.stat 的 file 减 shmem。三档满足 已用 + 可回收 + 空闲 = 总量。
 	MemCache uint64 `json:"mem_cache"`
+	// MemCacheAll 是 free(1) 的 buff/cache 列：Buffers + Cached +
+	// SReclaimable，含没有 swap 时收不回来的 tmpfs。
+	//
+	// 它和 MemCache 的差额就是 MemParts.Cold——内核认为「不一定收得回来」
+	// 的那块缓存，free 把它算在 used 里，面板也照此处理。
+	// cgroup 口径没有这个区分，容器里为 0，前端据此不显示合计。
+	MemCacheAll uint64 `json:"mem_cache_all,omitempty"`
 	// MemFree 是真正闲置的页，直接取 meminfo 的 MemFree，与 free(1) 的
-	// free 列一致。三档满足 实际 + 缓存 + 空闲 = 总量。
+	// free 列一致。三档满足 已用 + 可回收 + 空闲 = 总量。
 	MemFree uint64 `json:"mem_free"`
 	// MemAvail 是内核估的「还能分给新进程多少」，即 meminfo 的 MemAvailable。
 	//
-	// 它不参与三档：这个数故意保守，会从缓存里扣掉 min(页缓存/2, 水位)
-	// 当作「不一定收得回来」，所以在缓存多的机器上明显小于「空闲 + 可回收」。
-	// 实测一台 960MB 的机器 buff/cache 499MB、空闲 327MB，MemAvailable 只有
-	// 668MB（差了 158MB）——差额是内核的保留量，不是有人占着。
+	// 已用就是「总量 - MemAvail」，与 free(1) 的 used 列完全同口径——
+	// 这是面板最常被拿来对照的数，口径一致比「精确到字节」更重要。
 	//
-	// 它适合回答「现在再装个 MariaDB 会不会 OOM」，不适合回答「谁占了内存」。
-	// 软件商店的装前拦截用的就是它（internal/sysinfo.MemAvailable）。
+	// 代价要说明白：MemAvailable 会从缓存里扣掉 min(页缓存/2, 水位) 当作
+	// 「不一定收得回来」，于是缓存多的机器上 used 会偏高。那部分在浮层里
+	// 单列为「页缓存（未计入可用）」，能一眼看出差额去哪了，不必猜泄漏。
+	//
 	// cgroup 口径没有对应的统计项，容器里为 0，前端据此隐藏这行说明。
 	MemAvail uint64 `json:"mem_available,omitempty"`
 	// Container 表示内存与 CPU 数据来自 cgroup 限额而非宿主机 /proc。
@@ -64,19 +69,24 @@ type Snapshot struct {
 	MemParts *MemParts `json:"mem_parts,omitempty"`
 }
 
-// MemParts 是「实际占用」的构成，各项之和等于 MemUsed。
+// MemParts 是「已用」的构成，各项之和等于 MemUsed。
 //
-// 注意这个「实际」是「丢了缓存、换出 swap 之后仍然占着」的量，与 htop
-// 顶部那条 Mem 条、free(1) 的 used 列是同一个数。页缓存不算进来——它随时
-// 可以被内核丢掉；只有 tmpfs 例外，没有 swap 时收不回来，所以算实际占用。
+// 「已用」与 free(1) 的 used 同口径（总量 - MemAvailable）：它既包括进程
+// 与内核真正占着的页，也包括页缓存里内核认为不一定收得回的那一块
+// （Cold）。后者单列出来，是为了让「已用比 htop 高」有处可查。
 type MemParts struct {
 	// Anon 进程匿名页：堆、栈、Go heap、mmap(MAP_ANON)。所有进程加总，不只前 5。
 	Anon uint64 `json:"anon"`
-	// Shmem tmpfs 与共享内存。没有 swap 时收不回来，所以算「实际」不算「缓存」。
+	// Shmem tmpfs 与共享内存里收不回来的那部分（有 swap 时可能已被算进可用，
+	// 这里只取落在已用里的量）。
 	Shmem uint64 `json:"shmem"`
 	// Kernel 不可回收的内核内存：slab（SUnreclaim）、内核栈、页表、per-cpu
 	// 分配器、vmalloc 区。这几项都是内核自己占着的，页缓存一回收也不会还回来。
 	Kernel uint64 `json:"kernel"`
+	// Cold 页缓存里内核没算进可用的那块：MemCacheAll - MemCache。
+	// 数据还是缓存，只是内核按 min(缓存/2, 水位) 认为不一定收得回来，
+	// free 的 used 把它算成占用，面板保持一致。不含 tmpfs（已在 Shmem）。
+	Cold uint64 `json:"cold,omitempty"`
 	// Other 余项：`KReclaimable` 里非 slab 的部分、驱动与固件预留等
 	// 没被 meminfo 单列的分配。实测在 960MB 的机器上约 50MB，属正常范围。
 	Other uint64 `json:"other"`
@@ -112,6 +122,7 @@ func (c *Collector) Collect() Snapshot {
 
 	mem := memInfo()
 	s.MemTotal, s.MemUsed, s.MemCache, s.MemFree = mem.Total, mem.Used, mem.Cache, mem.Free
+	s.MemCacheAll = mem.CacheAll
 	s.MemAvail = mem.Avail
 	s.SwapTotal, s.SwapUsed = mem.SwapTotal, mem.SwapUsed
 	s.MemParts = mem.parts()
@@ -121,8 +132,13 @@ func (c *Collector) Collect() Snapshot {
 	// 用量取「current - 可回收文件页」：memory.current 里含 page cache，
 	// 面板更新一次写十几 MB 二进制就会让它涨一大截，直接展示会把
 	// 可回收的缓存报成进程占用。
+	//
+	// cgroup 没有 MemAvailable，也就没有「缓存里有多少被内核算成可用」这个
+	// 区分：已用里只留收不回来的 tmpfs，缓存合计与可回收是同一个数，
+	// 所以 MemCacheAll 置 0，前端不显示那行合计。
 	if lim, use, cache := cgroupMemDetail(); lim > 0 && lim < s.MemTotal {
 		s.MemTotal, s.MemUsed, s.MemCache = lim, use, cache
+		s.MemCacheAll = 0
 		s.MemFree = memFreeOf(lim, use, cache)
 		if use > lim {
 			s.MemUsed = lim
@@ -248,10 +264,12 @@ func (c *Collector) cpuPercentLocked() float64 {
 // memStats 是 /proc/meminfo 换算出来的内存三档。单位字节。
 type memStats struct {
 	Total     uint64
-	Used      uint64 // 实际占用：丢掉缓存、换出 swap 之后仍占着的量（free/htop 的 used）
-	Cache     uint64 // 可回收：Buffers + Cached + SReclaimable - Shmem
+	Used      uint64 // 已用：总量 - MemAvailable，与 free(1) 的 used 同口径
+	Cache     uint64 // 可回收：MemAvailable - MemFree，随时能被内核丢掉
+	CacheAll  uint64 // free 的 buff/cache：Buffers + Cached + SReclaimable，含 tmpfs
+	Cold      uint64 // CacheAll - Cache：缓存里内核没算进可用的部分，已含在 Used 里
 	Free      uint64 // 真正闲置：MemFree
-	Avail     uint64 // 内核估算的可用量：MemAvailable，不参与三档
+	Avail     uint64 // 内核估算的可用量：MemAvailable，等于 总量 - Used
 	SwapTotal uint64
 	SwapUsed  uint64
 
@@ -263,20 +281,29 @@ type memStats struct {
 
 // parts 把 memStats 里的构成转成对外结构，余项兜在 Other 里。
 func (m memStats) parts() *MemParts {
-	anon, shmem, kernel := m.Anon, m.Shmem, m.Kernel
+	anon, kernel := m.Anon, m.Kernel
 
-	if sum := anon + shmem + kernel; sum > m.Used && sum > 0 {
-		// 理论上三者不会超过 Used，但 meminfo 的多行是分别采样的，
+	// tmpfs 只有「收不回来」的那部分才算进已用：没有 swap 时它全在 Cold 里；
+	// 有 swap 时一部分已被算成可用，按 Cold 封顶，避免把它算两遍。
+	shmem := m.Shmem
+	if shmem > m.Cold {
+		shmem = m.Cold
+	}
+	cold := m.Cold - shmem
+
+	if sum := anon + shmem + kernel + cold; sum > m.Used && sum > 0 {
+		// 理论上四者不会超过 Used，但 meminfo 的多行是分别采样的，
 		// 抖动时可能自相矛盾。按比例压到 Used 以内，否则前端会出现
 		// 「构成比总数还大」这种一眼假的数据。最后一项取余数，
 		// 避免整除截断让各项之和差几个字节。
 		anon = m.Used * anon / sum
 		shmem = m.Used * shmem / sum
-		kernel = m.Used - anon - shmem
+		kernel = m.Used * kernel / sum
+		cold = m.Used - anon - shmem - kernel
 	}
 
-	p := &MemParts{Anon: anon, Shmem: shmem, Kernel: kernel}
-	if sum := anon + shmem + kernel; sum < m.Used {
+	p := &MemParts{Anon: anon, Shmem: shmem, Kernel: kernel, Cold: cold}
+	if sum := anon + shmem + kernel + cold; sum < m.Used {
 		p.Other = m.Used - sum
 	}
 	return p
@@ -290,74 +317,80 @@ func memInfo() memStats {
 	return parseMemInfo(string(raw))
 }
 
-// parseMemInfo 把 /proc/meminfo 的内容拆成「实际占用 / 可回收 / 空闲」。
+// parseMemInfo 把 /proc/meminfo 的内容拆成「已用 / 可回收 / 空闲」。
 //
-// 三档按 free(1) 与 htop 的口径，全部来自 meminfo 的直接计数，不做估算：
+// 口径与 free(1) 对齐，用户拿 SSH 里的 `free -h` 一比就能对上：
 //
-//	可回收 = Buffers + Cached + SReclaimable - Shmem
+//	已用   = 总量 - MemAvailable
+//	可回收 = MemAvailable - MemFree
 //	空闲   = MemFree
-//	实际   = 总量 - 可回收 - 空闲
+//	合计   = Buffers + Cached + SReclaimable（free 的 buff/cache 列）
 //
-// 这也是 cgroup 口径一直在用的算法（memory.current - (file - shmem)），
-// 两条路径从此同义。
+// 三档必然满足 已用 + 可回收 + 空闲 = 总量，因为可回收就是从可用量里
+// 减出来的。合计与可回收的差额是 Cold：缓存里内核按 min(缓存/2, 水位)
+// 判断「不一定收得回来」的那部分——它还在缓存里，但 free 的 used 已经
+// 把它算成占用，面板保持一致，并在浮层里单列，差额去哪了一眼能看到。
 //
-// 为什么不用「实际 = 总量 - MemAvailable」：MemAvailable 是内核对「还能分给
-// 新进程多少」的**保守估计**，它按 min(页缓存/2, 水位) 从缓存里扣掉一块，
-// 当作「不一定收得回来」。那块内存其实还是页缓存，内存一紧就会被丢掉，
-// 并没有谁占着。于是缓存越多、机器越空，这个公式高估得越厉害：现场一台
-// 960MB 的机器上 htop / free 都报 used 138MB，按 MemAvailable 算出来是 291MB，
-// 多出的 153MB 全是页缓存——而「实际占用」被高估的后果是用户去查根本不存在的
-// 泄漏，或者干脆加内存。
-//
-// 代价是「实际」不再等于「一定不会再 OOM 的安全垫」：真要看还能撑多少，
-// 看 MemAvailable（前端单独一行说明），软件商店的装前拦截也用它。
+// 为什么不再用 htop 的 `总量 - 空闲 - 缓存`：那个数把全部页缓存都当可回收，
+// 一台 960MB 的机器上比 free 低 150MB。数字更好看，但和系统自带工具对不上，
+// 排查时反而要多解释一遍。真要看「还能撑多少」，可回收与空闲两档都摆着。
 func parseMemInfo(raw string) memStats {
 	vals := parseMeminfoVals(raw)
 
 	var m memStats
 	m.Total = vals["MemTotal"]
 
-	// 全部页缓存（含可回收 slab）。tmpfs 在没有 swap 时收不回来，
-	// 所以减掉 Shmem，与 cgroup 口径的 file - shmem 保持一致。
-	cache := vals["Buffers"] + vals["Cached"] + vals["SReclaimable"]
-	if shm := vals["Shmem"]; shm < cache {
-		cache -= shm
-	} else {
-		cache = 0
+	free, hasFree := vals["MemFree"]
+	avail, hasAvail := vals["MemAvailable"]
+
+	// 3.14 之前的内核没有 MemAvailable，退回「空闲 + 缓存」当可用量。
+	// 可用量也不可能超过总量（LXC 里 meminfo 会报出这种自相矛盾的值）。
+	if !hasAvail || avail == 0 || avail > m.Total {
+		avail = free + vals["Buffers"] + vals["Cached"]
+	}
+	if avail > m.Total {
+		avail = m.Total
+	}
+	m.Avail = avail
+	m.Used = m.Total - avail
+
+	// free 的 buff/cache 列：含 tmpfs，它没有 swap 时收不回来。
+	m.CacheAll = vals["Buffers"] + vals["Cached"] + vals["SReclaimable"]
+	if m.CacheAll > m.Total {
+		m.CacheAll = m.Total
 	}
 
-	free, hasFree := vals["MemFree"]
 	if hasFree {
-		// 缓存不能把空闲之外的全吃掉——超过说明 meminfo 自相矛盾。
-		if free > m.Total {
-			free = m.Total
+		// 空闲不可能超过可用量，超过说明 meminfo 自相矛盾。
+		if free > avail {
+			free = avail
 		}
-		if cache > m.Total-free {
-			cache = m.Total - free
-		}
-		m.Free, m.Cache = free, cache
-		m.Used = m.Total - m.Free - m.Cache
+		m.Free = free
+		// 可用量里超出空闲的部分，就是内核认为随时能丢的页缓存。
+		m.Cache = avail - free
 	} else {
 		// 裁剪过的 meminfo（部分容器镜像删掉了 MemFree 这一行）：
-		// 退回以 MemAvailable 为锚，保证三档之和仍等于总量。
-		avail := vals["MemAvailable"]
-		if avail > m.Total {
-			avail = m.Total
+		// 以可用量为锚，缓存最多占满可用量，剩下的算空闲。
+		m.Cache = m.CacheAll
+		if m.Cache > avail {
+			m.Cache = avail
 		}
-		if cache > avail {
-			cache = avail
-		}
-		m.Cache, m.Free = cache, avail-cache
-		m.Used = m.Total - m.Cache - m.Free
+		m.Free = avail - m.Cache
+	}
+	if m.Cache > m.CacheAll {
+		m.Cache = m.CacheAll
 	}
 
-	// 内核估算的可用量，只做展示。3.14 之前的内核没有这一行。
-	m.Avail = vals["MemAvailable"]
-	if m.Avail > m.Total {
-		m.Avail = m.Total
+	// 冷缓存：合计里没被算进可用的那块，已经包括在已用里。
+	// 没有 MemFree 时连空闲都不知道，冷热无从区分，不硬猜。
+	if hasFree && m.CacheAll > m.Cache {
+		m.Cold = m.CacheAll - m.Cache
+	}
+	if m.Cold > m.Used {
+		m.Cold = m.Used
 	}
 
-	// 「实际占用」的构成，余项由 parts() 兜到 Other。
+	// 「已用」的构成，余项由 parts() 兜到 Other。
 	m.Anon = vals["AnonPages"]
 	m.Shmem = vals["Shmem"]
 	m.Kernel = vals["SUnreclaim"] + vals["KernelStack"] + vals["PageTables"] +

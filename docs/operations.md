@@ -11,61 +11,67 @@ README 只讲「能做什么」，本文讲「做到什么程度、为什么这�
 
 ## 内存口径
 
-概览把内存切成三档，全部来自 `/proc/meminfo` 的直接计数，不做估算，三档必然满足
-`实际 + 可回收 + 空闲 = 总量`：
+概览把内存切成三档，全部来自 `/proc/meminfo`，口径与 `free(1)` 完全对齐：
 
 | 档 | 算法 | 含义 |
 |---|---|---|
-| 实际 | `总量 - 空闲 - 可回收` | 丢掉页缓存、换出 swap 之后仍然占着的量，与 htop 顶部那条 Mem、`free` 的 used 列同口径 |
-| 可回收 | `Buffers + Cached + SReclaimable - Shmem` | `free` 的 buff/cache。内存一紧张就被内核丢掉，不算谁占着 |
+| 已用 | `总量 - MemAvailable` | 与 `free` 的 used 列同一个数：进程匿名页、内核占用、tmpfs，以及「冷缓存」 |
+| 可回收 | `MemAvailable - MemFree` | 内核认为内存一紧就能丢掉的那部分页缓存，随时可以腾出来 |
 | 空闲 | `MemFree` | 真正没人用的页，与 `free` 的 free 列一致 |
 
-tmpfs 要从可回收里扣掉：没有 swap 时它收不回来，只能算实际占用。
-
-**为什么不写「实际 = 总量 - MemAvailable」。** `MemAvailable` 是内核对「还能分给新进程
-多少」的*保守估计*，它会按 `min(页缓存/2, 水位)` 从缓存里扣掉一块当作「不一定收得回来」。
-那块内存其实还是页缓存，内存一紧就没了，并没有谁占着。于是缓存越多、机器越空，这个
-公式高估得越厉害——现场一台 960MB 的机器上：
+三档必然满足 `已用 + 可回收 + 空闲 = 总量`——可回收就是从可用量里减出来的。
+对照一台 960MB 的机器：
 
 ```
-htop 顶部      Mem 138M/960M          ← 实际占用
-free -m        used 291  free 327  buff/cache 499  available 668
-旧算法         实际 = 960 - 668 = 292MB   ← 多出 154MB，全是页缓存
+free -m                   面板
+used       291    →       已用 291
+buff/cache 493    →       可回收 341 + 冷缓存 151（两项加起来才是 493）
+free       327    →       空闲 327
+available  668    →       总量 - 已用
 ```
 
-少报空闲那 150MB 只是症状，真正的毛病是「实际占用」被高估，用户会去查根本不存在的泄漏，
-或者干脆加内存。所以 0.4.8 起改成上面这套，面板上的数字与 SSH 里 `htop` / `free` 一致。
+**冷缓存是什么。** `buff/cache` 里有一块，内核按 `min(页缓存/2, 水位)` 判断
+「不一定收得回来」，于是没算进 `MemAvailable`——`free` 的 used 已经把它算成
+占用。它仍然是页缓存（内存真紧张时大概率还是能丢），所以面板把它单列一项，
+而不是直接并进「进程匿名」：用户看到「面板的已用比 htop 高 150MB」时，
+差额有明确去处，不必去查不存在的泄漏。
 
-代价是「实际」不再等于「一定不会再 OOM 的安全垫」。那个问题用 `MemAvailable` 回答：
-它单独显示在内存浮层的底部（「内核估算可用 668 MB」），软件商店的装前拦截也用它
-（`internal/sysinfo.MemAvailable`）——保守的量适合判断「还能不能装下」，不适合回答
-「谁占了内存」。
+**为什么选 free 的口径，而不是 htop 的 `总量 - 空闲 - 缓存`。** 后者假设
+全部页缓存都能立刻回收，同一台机器上比 free 低 150MB。数字好看，但与系统
+自带工具对不上：用户 SSH 上去一敲 `free`，第一个数就不一样，排查时反而要
+先解释面板的口径。选系统默认口径，账可以当场核。
 
-容器口径本来就是这个算法（`memory.current - (file - shmem)`），两条路径现在同义。
-cgroup 没有 `MemAvailable` 的对应项，容器里不显示那行说明。
+代价是「已用」偏保守：缓存多的机器上它会贴着一半缓存算成占用。判断「还能
+不能装下 MariaDB」这类问题不要看它，看 `MemAvailable`（浮层底部标注
+「内核估算可用」），软件商店的装前拦截用的也是它（`internal/sysinfo.MemAvailable`）。
 
-**「实际」里都是谁？** 页缓存不在里面，剩下的四块：
+容器口径（cgroup）没有 `MemAvailable`，也就没有冷热之分：
+已用 = `memory.current - (file - shmem)`，可回收 = `file - shmem`，
+空闲 = 限额减两者。所以容器里不显示「缓存合计」那一行。
+
+**「已用」里都是谁？** 五块，各项之和等于已用：
 
 | 构成 | 来源（`/proc/meminfo`） | 说明 |
 |---|---|---|
 | 进程匿名 | `AnonPages` | 堆、栈、Go heap、`mmap(MAP_ANON)`，**所有进程**加总 |
-| tmpfs / 共享内存 | `Shmem` | 无 swap 收不回，所以算实际占用 |
+| tmpfs / 共享内存 | `Shmem` | 只统计收不回来的那部分；有 swap 时它可能已被算成可用 |
 | 内核 | `SUnreclaim + KernelStack + PageTables + Percpu + SecPageTables + VmallocUsed` | 不可回收 slab、内核栈、页表、per-cpu 分配器、vmalloc 区 |
+| 页缓存（未计入可用） | `Buffers + Cached + SReclaimable - 可回收` | 即上面的冷缓存，已扣掉 tmpfs（算在上一行） |
 | 其它 | 余项 | `KReclaimable` 里非 slab 的部分、驱动与固件预留、预分配的 HugePages 等没被 meminfo 单列的分配 |
 
 容器口径下这几项改读 `memory.stat`（`anon` / `shmem` / `slab_unreclaimable`），
 因为 `/proc/meminfo` 在容器里报的是宿主机的数。
 
 还有一处容易误会：**RSS 会重复计算共享页**（每个进程都把自己映射到的共享库算进
-自己的 RSS），所以「所有进程 RSS 之和」不能和「实际占用」直接相减。实测一台机器上
+自己的 RSS），所以「所有进程 RSS 之和」不能和「已用」直接相减。实测一台机器上
 前 5 名进程 RSS 合计 74MB、RSS 总和 181MB，而 `AnonPages` 只有 56MB——多出的 125MB
 就是被各进程重复计入的共享页。RSS 只适合回答「前 5 之外的那些进程大概占多少」。
 
 排查用的命令：
 
 ```bash
-free -m
-htop                     # 顶部 Mem 条：实际占用，与概览的数字应当一致
+free -m                  # 概览的「已用 / 可回收 / 空闲」应与这三列逐一对上
+htop                     # 顶部 Mem 条不含冷缓存，比概览的「已用」低一块，属正常
 grep -E 'MemTotal|MemFree|MemAvailable|Buffers|Cached|SReclaimable|Shmem|AnonPages|SUnreclaim|KernelStack|PageTables' /proc/meminfo
 # 「其它」偏大时，这一条能钉死它是什么（预留的 HugePages 最常被漏掉：
 # 它既不在 MemFree、也不在 Anon/Cached/Slab 里，却实打实占着内存）
