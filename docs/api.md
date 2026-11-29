@@ -68,6 +68,8 @@ GET    /api/v1/system/info              系统环境（发行版 / 内核 / cgro
 GET    /api/v1/system/disk-usage        磁盘占用扫描（path=&refresh=1，异步任务）
 GET    /api/v1/system/junk              磁盘垃圾扫描（refresh=1 绕过缓存，异步任务）
 POST   /api/v1/system/junk/clean        按类别清理（keys + confirm=CLEAN）
+GET    /api/v1/system/memory            内存缓存状态（能否清理 + 当前读数）
+POST   /api/v1/system/memory/clean      丢弃可回收缓存（level + confirm=CLEAN）
 GET    /api/v1/files                    目录列表
 GET    /api/v1/files/search             按文件名搜索（q=&limit=，子目录递归）
 GET    /api/v1/security/records         外网攻击记录（minutes=）
@@ -82,3 +84,12 @@ GET    /api/v1/updates/state            版本检查结果
 **不收路径**——具体位置与删除方式由服务端白名单决定；还要 `confirm=CLEAN`，
 并记一条 `junk_clean` 审计。每个类别各自返回 `freed` / `files` / `note` / `error`，
 一项失败不会中断整批。
+
+内存清理是同步的，没有任务与轮询：`GET /system/memory` 返回
+`supported` / `can_clean` / `reason` 与当前 `snapshot`（`total`、`available`、
+`free`、`cache_all`、`swap_total`、`swap_used`、`dirty`、`writeback`）。
+`POST /system/memory/clean` 收 `level`（1 页缓存、2 可回收 slab、3 两者，缺省 3）
+与 `confirm=CLEAN`，返回清理前后的两份快照、`freed`（可用内存增量）、
+`cached`（缓存减少量）与一句 `note`，并记 `memory_clean` 审计。
+非 Linux 或没有写 `drop_caches` 权限时，`supported` / `can_clean` 为 false，
+`reason` 说明原因，清理接口直接报错——不会静默什么都不做。

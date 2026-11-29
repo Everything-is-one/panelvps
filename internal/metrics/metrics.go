@@ -309,6 +309,57 @@ func (m memStats) parts() *MemParts {
 	return p
 }
 
+// MemSnapshot 是内存清理前后比对用的原始口径，单位字节。
+//
+// 只暴露 drop_caches 关心的几项：清理前读一次、清理后再读一次，差值就是
+// 这个动作真正换来的空间。主线是 Available——面板的「已用」就是
+// 总量 - Available，拿它算才知道清理后数字为什么会变、变了多少。
+type MemSnapshot struct {
+	Total     uint64 `json:"total"`
+	Available uint64 `json:"available"`
+	Free      uint64 `json:"free"`
+	// CacheAll 是 free(1) 的 buff/cache 列：Buffers + Cached + SReclaimable，含 tmpfs。
+	CacheAll  uint64 `json:"cache_all"`
+	SwapTotal uint64 `json:"swap_total"`
+	SwapUsed  uint64 `json:"swap_used"`
+	// Dirty 与 Writeback 决定 sync 要不要等：没有脏页时丢弃缓存是瞬时的。
+	Dirty     uint64 `json:"dirty"`
+	Writeback uint64 `json:"writeback"`
+}
+
+// ReadMemSnapshot 读一次 /proc/meminfo。第二个返回值为 false 表示当前环境
+// 读不到（非 Linux、或容器里 /proc 被裁剪），调用方据此判断功能是否可用。
+func ReadMemSnapshot() (MemSnapshot, bool) {
+	raw, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return MemSnapshot{}, false
+	}
+	v := parseMeminfoVals(string(raw))
+	if v["MemTotal"] == 0 {
+		return MemSnapshot{}, false
+	}
+	s := MemSnapshot{
+		Total:     v["MemTotal"],
+		Available: v["MemAvailable"],
+		Free:      v["MemFree"],
+		CacheAll:  v["Buffers"] + v["Cached"] + v["SReclaimable"],
+		SwapTotal: v["SwapTotal"],
+		Dirty:     v["Dirty"],
+		Writeback: v["Writeback"],
+	}
+	if s.SwapTotal > v["SwapFree"] {
+		s.SwapUsed = s.SwapTotal - v["SwapFree"]
+	}
+	// 3.14 之前没有 MemAvailable，退回「空闲 + 缓存」。
+	if s.Available == 0 || s.Available > s.Total {
+		s.Available = s.Free + s.CacheAll
+		if s.Available > s.Total {
+			s.Available = s.Total
+		}
+	}
+	return s, true
+}
+
 func memInfo() memStats {
 	raw, err := os.ReadFile("/proc/meminfo")
 	if err != nil {

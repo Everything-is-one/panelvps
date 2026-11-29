@@ -25,6 +25,7 @@ import (
 	"github.com/Everything-is-one/panelvps/internal/geoip"
 	"github.com/Everything-is-one/panelvps/internal/jobs"
 	"github.com/Everything-is-one/panelvps/internal/junk"
+	"github.com/Everything-is-one/panelvps/internal/memclean"
 	"github.com/Everything-is-one/panelvps/internal/metrics"
 	"github.com/Everything-is-one/panelvps/internal/notify"
 	"github.com/Everything-is-one/panelvps/internal/relay"
@@ -77,6 +78,7 @@ type Server struct {
 	relays   *relay.Manager
 	disk     *metrics.DiskScanner
 	junkScan *junk.Scanner
+	memClean *memclean.Cleaner
 	geo      *geoip.Resolver
 
 	// accessPath 是生效中的访问后缀。放在这里而不是只读 cfg：
@@ -191,6 +193,7 @@ func New(cfg *config.Config, st *store.Store, logger *slog.Logger) (*Server, err
 	s.termTicket = map[string]time.Time{}
 	s.disk = metrics.NewDiskScanner()
 	s.junkScan = junk.NewScanner(junk.Options{DataDir: cfg.DataDir})
+	s.memClean = memclean.New(nil)
 	s.geo = geoip.New()
 	s.accessPath.Store(cfg.AccessPath)
 	s.permaThreshold.Store(int32(cfg.SSHGuardPermaThreshold))
@@ -257,6 +260,9 @@ func (s *Server) routes() {
 	// 磁盘垃圾清理：同样是异步扫描；清理动作只认类别键，路径在服务端写死
 	s.mux.HandleFunc("GET /api/v1/system/junk", s.requireAuth(s.handleJunkScan))
 	s.mux.HandleFunc("POST /api/v1/system/junk/clean", s.requireAuth(s.handleJunkClean))
+	// 内存缓存清理：只丢可回收的页缓存与 slab，不碰进程内存与 swap
+	s.mux.HandleFunc("GET /api/v1/system/memory", s.requireAuth(s.handleMemoryState))
+	s.mux.HandleFunc("POST /api/v1/system/memory/clean", s.requireAuth(s.handleMemoryClean))
 
 	// 控制台：访问方式、账号、BBR、重启
 	s.mux.HandleFunc("GET /api/v1/control", s.requireAuth(s.handleControlStatus))

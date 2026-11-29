@@ -437,6 +437,11 @@ function memTipBody(data) {
   const used = numv(memSnap && memSnap.mem_used);
   if (memSnap && memSnap.mem_parts && used > 0) {
     nodes.push(...memPartsBlock(memSnap));
+    // 「能不能清」这件事只在这里提一句：用户看到缓存占得多，第一反应就是想清掉，
+    // 得让他知道去哪清，以及清了也动不了进程内存。
+    if (numv(memSnap.mem_cache) > 0) {
+      nodes.push(el("div", { class: "mp-note", text: "可回收的缓存可以在「清理」页释放。" }));
+    }
   }
 
   const items = data.items || [];
@@ -817,7 +822,7 @@ const VIEW_META = {
   terminal: ["终端", "以 root 身份执行命令"],
   firewall: ["安全", "防火墙、封禁与外网扫描爆破记录"],
   logs: ["日志", "面板运行日志与系统日志"],
-  junk: ["清理", "包缓存、日志归档、临时文件与悬空镜像"],
+  junk: ["清理", "包缓存、日志归档、临时文件、悬空镜像与内存缓存"],
   store: ["商店", "一键安装常用服务"],
   backup: ["备份", "数据库、配置与站点打包"],
   settings: ["设置", "访问方式、账号与路径配置"],
@@ -3515,6 +3520,100 @@ function renderJunkView(root) {
     }
   };
 
+  // ---- 内存缓存 ----
+  // 与磁盘垃圾放在同一页：都是「把占着但没用的东西放掉」，用户不该去两个地方找。
+  // 但它不是删除动作——丢的是内核随时能重建的缓存，没有文件、没有路径。
+  const memBtn = el("button", { class: "ghost", text: "释放缓存", disabled: true, onclick: () => dropCache() });
+  const memLine = el("div", { class: "hint", text: "正在读取内存状况…" });
+  const memBarBox = el("div", {});
+  // 空 msg 会留下 28px 的空白（min-height + margin），这张卡本来就短，先藏起来
+  const memMsg = el("div", { class: "msg", style: "display:none" });
+  let memState = null;
+
+  const paintMemory = (st) => {
+    memState = st;
+    const m = st.snapshot || {};
+    const total = numv(m.total), avail = numv(m.available), free = numv(m.free);
+    // 与概览同一套口径：已用 = 总量 - 可用，可回收 = 可用 - 空闲。
+    const used = Math.max(0, total - avail);
+    const cache = Math.max(0, avail - free);
+    const cacheAll = numv(m.cache_all);
+
+    if (!st.supported) {
+      memLine.textContent = st.reason || "当前环境不支持内存清理";
+      memBarBox.replaceChildren();
+      memBtn.disabled = true;
+      memBtn.title = st.reason || "";
+      return;
+    }
+    const share = total > 0 ? used / total : 0;
+    memLine.textContent = "已用 " + fmtBytes(used) + " / 共 " + fmtBytes(total) +
+      " · 可回收 " + fmtBytes(cache) + " · 空闲 " + fmtBytes(free) +
+      (cacheAll > 0 ? " · 缓存合计 " + fmtBytes(cacheAll) : "");
+    memBarBox.replaceChildren(bar([
+      { pct: pct(used, total), cls: "used" + (share >= 0.9 ? " crit" : share >= 0.75 ? " warn" : ""),
+        title: "已用 " + fmtBytes(used) },
+      { pct: pct(cache, total), cls: "cache", title: "可回收缓存 " + fmtBytes(cache) },
+    ]));
+    memBtn.disabled = !st.can_clean;
+    memBtn.title = st.can_clean ? "" : (st.reason || "");
+    if (!st.can_clean && st.reason) memLine.textContent += "　—— " + st.reason;
+  };
+
+  const loadMemory = async () => {
+    try {
+      const st = await api("GET", "/api/v1/system/memory");
+      if (!alive()) return;
+      paintMemory(st);
+    } catch (e) {
+      if (!isCancel(e) && alive()) memLine.textContent = "读取内存状况失败：" + e.message;
+    }
+  };
+
+  // 不删任何东西，所以确认框的重点不是「不可恢复」，而是「别指望它省内存」：
+  // 丢缓存会让「已用」立刻变好看，进程占用却一分没动，不写清楚就是在骗人。
+  const dropCache = async () => {
+    const ask = "将丢弃系统缓存：\n" +
+      "· 页缓存（文件内容、目录项、索引节点）\n" +
+      "· 可回收的 slab\n\n" +
+      "影响：\n" +
+      "· 不会减少任何进程占用，swap 也不动\n" +
+      "· 「已用」会下降，降的是页缓存；系统需要重新读盘，短时间内变慢属正常\n" +
+      "· 数据库的 buffer pool 属于进程内存，不受影响\n\n" +
+      "继续？";
+    if (!confirm(ask)) return;
+    memBtn.disabled = true;
+    memMsg.className = "msg";
+    memMsg.style.display = "";
+    memMsg.textContent = "正在刷脏页并丢弃缓存…";
+    try {
+      const r = await api("POST", "/api/v1/system/memory/clean",
+        { level: 3, confirm: "CLEAN" }, { timeout: 120000 });
+      memMsg.className = "msg ok";
+      memMsg.textContent = r.note || "已清理。";
+      if (memState) paintMemory(Object.assign({}, memState, { snapshot: r.after }));
+    } catch (e) {
+      memMsg.className = "msg err";
+      memMsg.textContent = "清理失败：" + e.message;
+    } finally {
+      loadMemory();
+    }
+  };
+
+  const memCard = el("div", { class: "card section" }, [
+    el("div", { class: "card-head" }, [
+      el("div", {}, [
+        el("h2", { text: "内存缓存" }),
+        el("div", { class: "sub", text: "只丢弃可回收的页缓存与 slab，不动进程内存、不动 swap" }),
+      ]),
+      memBtn,
+    ]),
+    memLine,
+    memBarBox,
+    memMsg,
+    el("div", { class: "hint", style: "margin-top:10px", text: "清理前后都是真实读数：缓存合计降了多少、可用内存涨了多少，做完写在这里。进程占用不会因此减少——这是「丢缓存」不是「省内存」。" }),
+  ]);
+
   const loadDisk = async () => {
     try {
       const d = await api("GET", "/api/v1/system/stat");
@@ -3581,10 +3680,11 @@ function renderJunkView(root) {
     applySelection();
   });
 
+  loadMemory();
   loadDisk();
   load(false);
 
-  root.replaceChildren(card("磁盘垃圾", [
+  root.replaceChildren(memCard, card("磁盘垃圾", [
     el("div", { class: "row wrap toolbar" }, [
       scanBtn,
       el("span", { class: "tool-divider" }),
