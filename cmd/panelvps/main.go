@@ -285,6 +285,11 @@ func runServe(cfgPath string) error {
 		t := time.NewTicker(time.Minute)
 		defer t.Stop()
 		for range t.C {
+			// 先结算自然月周期再采集本分钟增量，新周期的数字从 0 开始；
+			// 反过来会让刚清零的账号被上一次的余量顶一下。
+			if err := srv.RolloverTraffic(context.Background()); err != nil {
+				logger.Debug("自然月流量重置失败", "err", err)
+			}
 			if err := srv.CollectTraffic(context.Background()); err != nil {
 				logger.Debug("采集流量失败", "err", err)
 			}

@@ -40,6 +40,9 @@ CREATE TABLE IF NOT EXISTS clients (
     total_bytes INTEGER NOT NULL DEFAULT 0,
     expires_at  INTEGER,
     created_at  INTEGER NOT NULL,
+    cycle       TEXT    NOT NULL DEFAULT 'none',
+    cycle_anchor INTEGER NOT NULL DEFAULT 0,
+    quota_auto_disabled INTEGER NOT NULL DEFAULT 0,
     UNIQUE(inbound_id, email)
 );
 CREATE INDEX IF NOT EXISTS idx_clients_inbound ON clients(inbound_id);
@@ -96,6 +99,16 @@ type Client struct {
 	TotalBytes int64 // 0 表示不限
 	ExpiresAt  sql.NullTime
 	CreatedAt  time.Time
+	// Cycle 是流量配额的重置周期：none（一次性，用完为止）或 monthly。
+	Cycle string
+	// CycleAnchor 是当前计费周期的起点。按自然月重置时必须记住它：
+	// up/down 只增不减，没有起点就无从判断「这个月」是从哪天算起。
+	// 0 表示尚未初始化，按月用户会在下次保存时补上。
+	CycleAnchor int64
+	// QuotaAutoDisabled 标记「因为超额被系统自动停用」。
+	// 它和 enabled 分开存是必须的：管理员手动停用的用户，月度重置时
+	// 不该被顺手解禁，否则一次重置就把人工封禁放开了。
+	QuotaAutoDisabled bool
 }
 
 // QuotaExceeded 判断是否已超出配额。
@@ -226,12 +239,16 @@ func (s *Store) DeleteInbound(ctx context.Context, id int64) error {
 
 // ---------- clients ----------
 
+// clientColumns 是所有客户端查询的列清单。四处 SELECT 共用一份，
+// 避免加字段时漏掉某一处——scanClient 的列数对不上会直接报错，
+// 但漏在 SELECT 里只会让新字段静默取到零值。
+const clientColumns = `id, inbound_id, email, secret, flow, level, enabled, up, down,
+	       total_bytes, expires_at, created_at, cycle, cycle_anchor, quota_auto_disabled`
+
 // ListClientsByInbound 返回某入站下的全部客户端。
 func (s *Store) ListClientsByInbound(ctx context.Context, inboundID int64) ([]Client, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, inbound_id, email, secret, flow, level, enabled, up, down,
-		        total_bytes, expires_at, created_at
-		   FROM clients WHERE inbound_id = ? ORDER BY id`, inboundID)
+		`SELECT `+clientColumns+` FROM clients WHERE inbound_id = ? ORDER BY id`, inboundID)
 	if err != nil {
 		return nil, err
 	}
@@ -254,8 +271,7 @@ func (s *Store) ClientsByInboundIDs(ctx context.Context, ids []int64) (map[int64
 	if len(ids) == 0 {
 		return out, nil
 	}
-	query := `SELECT id, inbound_id, email, secret, flow, level, enabled, up, down,
-	                 total_bytes, expires_at, created_at
+	query := `SELECT ` + clientColumns + `
 	            FROM clients WHERE inbound_id IN (?` + placeholders(len(ids)-1) + `) ORDER BY id`
 	args := make([]any, len(ids))
 	for i, id := range ids {
@@ -279,28 +295,25 @@ func (s *Store) ClientsByInboundIDs(ctx context.Context, ids []int64) (map[int64
 // ClientByID 按主键查询。
 func (s *Store) ClientByID(ctx context.Context, id int64) (*Client, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT id, inbound_id, email, secret, flow, level, enabled, up, down,
-		        total_bytes, expires_at, created_at
-		   FROM clients WHERE id = ?`, id)
+		`SELECT `+clientColumns+` FROM clients WHERE id = ?`, id)
 	return scanClient(row)
 }
 
 // ClientByEmail 用于统计回填时按 email 定位用户。
 func (s *Store) ClientByEmail(ctx context.Context, email string) (*Client, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT id, inbound_id, email, secret, flow, level, enabled, up, down,
-		        total_bytes, expires_at, created_at
-		   FROM clients WHERE email = ?`, email)
+		`SELECT `+clientColumns+` FROM clients WHERE email = ?`, email)
 	return scanClient(row)
 }
 
 func scanClient(r rowScanner) (*Client, error) {
 	var c Client
-	var enabled int
+	var enabled, quotaAuto int
 	var expires sql.NullInt64
 	var created int64
 	err := r.Scan(&c.ID, &c.InboundID, &c.Email, &c.Secret, &c.Flow, &c.Level, &enabled,
-		&c.Up, &c.Down, &c.TotalBytes, &expires, &created)
+		&c.Up, &c.Down, &c.TotalBytes, &expires, &created,
+		&c.Cycle, &c.CycleAnchor, &quotaAuto)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -308,6 +321,7 @@ func scanClient(r rowScanner) (*Client, error) {
 		return nil, err
 	}
 	c.Enabled = enabled == 1
+	c.QuotaAutoDisabled = quotaAuto == 1
 	c.CreatedAt = time.Unix(created, 0)
 	if expires.Valid {
 		c.ExpiresAt = sql.NullTime{Time: time.Unix(expires.Int64, 0), Valid: true}
@@ -321,12 +335,20 @@ func (s *Store) CreateClient(ctx context.Context, c *Client) (int64, error) {
 	if c.ExpiresAt.Valid {
 		expires = c.ExpiresAt.Time.Unix()
 	}
+	now := time.Now()
+	// 按月用户没有起点就没法判断何时清零，这里兜底补一次，
+	// 免得调用方漏设导致「选了每月重置却永远不重置」。
+	if c.Cycle == CycleMonthly && c.CycleAnchor == 0 {
+		c.CycleAnchor = MonthStart(now).Unix()
+	}
 	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO clients(inbound_id, email, secret, flow, level, enabled, up, down,
-		                     total_bytes, expires_at, created_at)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		                     total_bytes, expires_at, created_at, cycle, cycle_anchor,
+		                     quota_auto_disabled)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		c.InboundID, c.Email, c.Secret, c.Flow, c.Level, boolToInt(c.Enabled),
-		c.Up, c.Down, c.TotalBytes, expires, time.Now().Unix())
+		c.Up, c.Down, c.TotalBytes, expires, now.Unix(), c.Cycle, c.CycleAnchor,
+		boolToInt(c.QuotaAutoDisabled))
 	if err != nil {
 		return 0, err
 	}
@@ -339,12 +361,15 @@ func (s *Store) UpdateClient(ctx context.Context, c *Client) error {
 	if c.ExpiresAt.Valid {
 		expires = c.ExpiresAt.Time.Unix()
 	}
+	if c.Cycle == CycleMonthly && c.CycleAnchor == 0 {
+		c.CycleAnchor = MonthStart(time.Now()).Unix()
+	}
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE clients SET email=?, secret=?, flow=?, level=?, enabled=?,
-		        total_bytes=?, expires_at=?
+		        total_bytes=?, expires_at=?, cycle=?, cycle_anchor=?
 		  WHERE id=?`,
 		c.Email, c.Secret, c.Flow, c.Level, boolToInt(c.Enabled),
-		c.TotalBytes, expires, c.ID)
+		c.TotalBytes, expires, c.Cycle, c.CycleAnchor, c.ID)
 	if err != nil {
 		return err
 	}
@@ -378,26 +403,151 @@ func (s *Store) AddClientTraffic(ctx context.Context, id, upDelta, downDelta int
 }
 
 // ResetClientTraffic 清零某个用户的流量。
+//
+// 同时把周期起点推到「当前所在周期的第一天」：手动清零之后，用户重新开始
+// 计数，但月度重置的节奏不该被打乱（清零不等于开一个新周期）。
 func (s *Store) ResetClientTraffic(ctx context.Context, id int64) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE clients SET up = 0, down = 0 WHERE id = ?`, id)
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE clients SET up = 0, down = 0,
+		        cycle_anchor = CASE WHEN cycle = ? AND cycle_anchor > 0 THEN ? ELSE cycle_anchor END
+		  WHERE id = ?`,
+		CycleMonthly, MonthStart(time.Now()).Unix(), id)
 	return err
 }
 
-// AutoDisableExhausted 把超额/过期的用户置为禁用，返回受影响条数。
+// SyncQuotaState 让 enabled 与配额状态保持一致，返回被改动的行数。
 //
 // 这是配额真正生效的地方：仅靠生成配置时过滤，用户会一直停在「看起来能用
 // 但连不上」的状态；显式置灰才能让界面和实际一致。
-func (s *Store) AutoDisableExhausted(ctx context.Context) (int64, error) {
-	now := time.Now().Unix()
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE clients SET enabled = 0
-		  WHERE enabled = 1
-		    AND ((total_bytes > 0 AND up + down >= total_bytes)
-		      OR (expires_at IS NOT NULL AND expires_at > 0 AND expires_at < ?))`, now)
+//
+// 三件事：
+//  1. 超额的停用，并打上 quota_auto_disabled，好让月度重置知道该解禁谁；
+//  2. 过期的停用，但不打标——过期是终局，重置流量也不该复活；
+//  3. 之前因超额被停用、现在不再超额的（管理员调大了配额），恢复启用。
+func (s *Store) SyncQuotaState(ctx context.Context, now time.Time) (int64, error) {
+	exhausted, err := s.db.ExecContext(ctx,
+		`UPDATE clients SET enabled = 0, quota_auto_disabled = 1
+		  WHERE enabled = 1 AND total_bytes > 0 AND up + down >= total_bytes`)
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	expired, err := s.db.ExecContext(ctx,
+		`UPDATE clients SET enabled = 0
+		  WHERE enabled = 1 AND expires_at IS NOT NULL AND expires_at > 0 AND expires_at < ?`,
+		now.Unix())
+	if err != nil {
+		return 0, err
+	}
+	restored, err := s.db.ExecContext(ctx,
+		`UPDATE clients SET enabled = 1, quota_auto_disabled = 0
+		  WHERE enabled = 0 AND quota_auto_disabled = 1
+		    AND (total_bytes = 0 OR up + down < total_bytes)
+		    AND (expires_at IS NULL OR expires_at = 0 OR expires_at >= ?)`,
+		now.Unix())
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, r := range []sql.Result{exhausted, expired, restored} {
+		if n, err := r.RowsAffected(); err == nil {
+			total += n
+		}
+	}
+	return total, nil
+}
+
+// ---------- 计费周期 ----------
+
+// CycleMonthly 表示流量按自然月重置；none（默认）表示一次性，用完为止。
+const CycleMonthly = "monthly"
+
+// MonthStart 返回 t 所在自然月的 1 号 00:00（沿用 t 的时区）。
+func MonthStart(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location())
+}
+
+// CycleStart 返回 now 所在计费周期的起点。
+//
+// anchor 是上一次重置记下的周期起点。这里用「月份差」直接算出目标月份，
+// 而不是循环 AddDate——跨几年也只是几次算术，不会有性能问题。
+//
+// 时区必须统一：anchor 存的是 unix 秒，读回来是 UTC，而 now 是本地时间。
+// 直接用各自的 Location 取月份会在月初那 8 小时里错位，所以先把 anchor
+// 换算到 now 的时区再取年月。
+//
+// 返回值等于 anchor（按秒比对）表示尚未跨月，不需要重置。
+func CycleStart(anchor, now time.Time) time.Time {
+	if anchor.IsZero() {
+		return time.Time{}
+	}
+	a := anchor.In(now.Location())
+	start := MonthStart(a)
+	months := (now.Year()-start.Year())*12 + int(now.Month()) - int(start.Month())
+	if months <= 0 {
+		// anchor 不在 now 之前：要么是同一个月（正常），要么是数据异常 /
+		// 时钟倒退到了上一个周期。两种情况都归位到 now 所在月——同月时
+		// 结果和 anchor 相同不会触发重置，异常时顺手把 anchor 修正回来。
+		return MonthStart(now)
+	}
+	return start.AddDate(0, months, 0)
+}
+
+// RolloverTraffic 把跨过自然月边界的用户流量清零，返回被重置的数量。
+//
+// 只处理 cycle=monthly 的用户。清零时一并处理 quota_auto_disabled：
+// 因超额被停用的恢复启用（新周期又有额度了），但已过期的不恢复——
+// 否则会出现「界面显示正常、实际连不上」的矛盾状态。
+func (s *Store) RolloverTraffic(ctx context.Context, now time.Time) (int64, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, cycle_anchor FROM clients WHERE cycle = ? AND cycle_anchor > 0`, CycleMonthly)
+	if err != nil {
+		return 0, err
+	}
+	type due struct {
+		id     int64
+		anchor int64
+	}
+	var list []due
+	for rows.Next() {
+		var d due
+		if err := rows.Scan(&d.id, &d.anchor); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		start := CycleStart(time.Unix(d.anchor, 0), now)
+		if start.Unix() != d.anchor {
+			list = append(list, due{id: d.id, anchor: start.Unix()})
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(list) == 0 {
+		return 0, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, d := range list {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE clients SET up = 0, down = 0, cycle_anchor = ?,
+			        enabled = CASE WHEN quota_auto_disabled = 1
+			                        AND (expires_at IS NULL OR expires_at = 0 OR expires_at > ?)
+			                       THEN 1 ELSE enabled END,
+			        quota_auto_disabled = 0
+			  WHERE id = ?`, d.anchor, now.Unix(), d.id); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int64(len(list)), nil
 }
 
 // ---------- traffic cursors ----------

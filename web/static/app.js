@@ -1322,7 +1322,18 @@ function statusBadge(c) {
 
 function usedCell(c) {
   const used = fmtBytes(c.up + c.down);
-  return el("td", { class: "mono", text: c.total_bytes > 0 ? used + " / " + fmtBytes(c.total_bytes) : used });
+  const td = el("td", { class: "mono", text: c.total_bytes > 0 ? used + " / " + fmtBytes(c.total_bytes) : used });
+  // 「按月」和「一次性」必须一眼能分：同样是 0 / 200 GB，一个会回血，
+  // 一个用完就断，用户被断线时的第一反应完全不同。
+  if (c.cycle === "monthly") {
+    td.appendChild(el("span", { class: "cycle-tag", text: "按月" }));
+    if (c.cycle_reset_at) {
+      td.title = "每月 1 号清零 · 下次重置 " + fmtDate(new Date(c.cycle_reset_at));
+    }
+  } else if (c.total_bytes > 0) {
+    td.title = "一次性配额，用完为止，不会按月恢复";
+  }
+  return td;
 }
 
 function inboundCard(ib, data) {
@@ -1336,6 +1347,10 @@ function inboundCard(ib, data) {
     const quota = c.total_bytes > 0
       ? fmtBytes(c.up + c.down) + " / " + fmtBytes(c.total_bytes)
       : fmtBytes(c.up + c.down);
+    const quotaCell = el("td", { class: "mono", text: quota });
+    if (c.cycle === "monthly") {
+      quotaCell.appendChild(el("span", { class: "cycle-tag", text: "按月" }));
+    }
     const actions = el("div", { class: "row" }, [
       el("button", { class: "link", text: "链接", onclick: () => showLink(c) }),
       el("button", { class: "link", text: "编辑", onclick: () => clientForm(ib, c) }),
@@ -1347,7 +1362,7 @@ function inboundCard(ib, data) {
         el("div", { text: c.email }),
         el("div", { class: "mono muted", text: c.secret.slice(0, 18) + (c.secret.length > 18 ? "…" : "") }),
       ]),
-      el("td", { class: "mono", text: quota }),
+      quotaCell,
       expiryCell(c.expires_at),
       el("td", {}, [statusBadge(c)]),
       el("td", { class: "right" }, [actions]),
@@ -1656,6 +1671,10 @@ function clientForm(ib, existing) {
     placeholder: "0 表示不限",
   });
   const expiry = el("input", { type: "date" });
+  const cycle = select([
+    ["none", "一次性（用完为止）"],
+    ["monthly", "每月 1 号重置"],
+  ], isEdit ? (existing.cycle || "none") : "none");
   const forever = el("input", { type: "checkbox" });
   const enabled = el("input", { type: "checkbox" });
 
@@ -1689,6 +1708,7 @@ function clientForm(ib, existing) {
       email: email.value.trim(),
       total_bytes: 0,
       enabled: enabled.checked,
+      cycle: cycle.value,
     };
     const gb = parseFloat(quota.value);
     if (!isNaN(gb) && gb > 0) body.total_bytes = Math.round(gb * 1024 * 1024 * 1024);
@@ -1739,11 +1759,12 @@ function clientForm(ib, existing) {
     field("用户标识", email, "全局唯一；Xray 用它区分流量归属"),
     el("div", { class: "row" }, [
       field("流量配额（GB）", quota, "留空或 0 表示不限"),
-      field("到期日期", el("div", { class: "row", style: "gap:12px" }, [
-        expiry,
-        el("label", { class: "check-inline" }, [forever, el("span", { text: "永久有效" })]),
-      ]), "到期后 Xray 拒绝握手，可随时改"),
+      field("流量周期", cycle, "每月 1 号 00:00 清零"),
     ]),
+    field("到期日期", el("div", { class: "row", style: "gap:12px" }, [
+      expiry,
+      el("label", { class: "check-inline" }, [forever, el("span", { text: "永久有效" })]),
+    ]), "到期后 Xray 拒绝握手，可随时改"),
     el("label", { class: "row", style: "margin-top:4px" }, [enabled, el("span", { text: "启用该用户" })]),
     el("div", { class: "actions" }, [submit, resetTraffic]),
     msg,

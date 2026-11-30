@@ -174,7 +174,22 @@ func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, relaySchema); err != nil {
 		return fmt.Errorf("初始化中转表结构失败: %w", err)
 	}
-	for _, v := range []int{1, 2, 3, 4, 5} {
+	// v6：流量配额的自然月重置。
+	//
+	// up/down 是单调累加的，光有一个 total_bytes 只能说「一共用多少」，
+	// 说不了「这个月用了多少」。所以要记住周期起点，跨月时才知道该清零。
+	// quota_auto_disabled 单独存：enabled 一个字段分不清「管理员手动停用」
+	// 和「超额被系统停用」，月度重置就会把人工封禁也一起放开。
+	for _, col := range []struct{ name, ddl string }{
+		{"cycle", "cycle TEXT NOT NULL DEFAULT 'none'"},
+		{"cycle_anchor", "cycle_anchor INTEGER NOT NULL DEFAULT 0"},
+		{"quota_auto_disabled", "quota_auto_disabled INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if err := s.addColumnIfMissing(ctx, "clients", col.name, col.ddl); err != nil {
+			return fmt.Errorf("补 clients.%s 失败: %w", col.name, err)
+		}
+	}
+	for _, v := range []int{1, 2, 3, 4, 5, 6} {
 		if _, err := s.db.ExecContext(ctx,
 			`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(?, ?)`,
 			v, time.Now().Unix()); err != nil {

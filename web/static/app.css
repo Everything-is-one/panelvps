@@ -481,6 +481,17 @@ table.clients td { vertical-align: middle; }
   content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; flex: 0 0 5px;
 }
 
+/* 流量周期标记：跟在「已用 / 配额」后面。用中性灰，不抢配额数字的注意力，
+ * 但必须可见——同一个 0 / 200 GB，按月会回血、一次性会断线。 */
+.cycle-tag {
+  margin-left: 6px; padding: 0 5px; border-radius: var(--radius-xs);
+  font-family: var(--font-sans, inherit); font-size: 11px; line-height: 17px;
+  vertical-align: 1px;
+  background: var(--surface-3); color: var(--muted);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+  white-space: nowrap;
+}
+
 /* 操作行：按钮之间统一 12px，和上方字段拉开 16px。
  * 之前直接写 margin-top:6px + gap:10px，按钮看起来贴在上面控件上。 */
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 16px; }

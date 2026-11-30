@@ -48,6 +48,10 @@ type clientView struct {
 	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
 	Active     bool       `json:"active"`
 	Link       string     `json:"link,omitempty"`
+	// Cycle 是流量配额的重置周期：none（一次性）或 monthly（自然月）。
+	Cycle string `json:"cycle"`
+	// CycleResetAt 是本周期结束、也就是下次自动清零的时刻。仅 monthly 有值。
+	CycleResetAt *time.Time `json:"cycle_reset_at,omitempty"`
 }
 
 type inboundView struct {
@@ -106,11 +110,15 @@ func (s *Server) handleProxiesOverview(w http.ResponseWriter, r *http.Request) {
 				ID: c.ID, InboundID: c.InboundID, Email: c.Email, Secret: c.Secret,
 				Flow: c.Flow, Level: c.Level, Enabled: c.Enabled,
 				Up: c.Up, Down: c.Down, TotalBytes: c.TotalBytes,
-				Active: c.Active(now),
+				Active: c.Active(now), Cycle: c.Cycle,
 			}
 			if c.ExpiresAt.Valid {
 				t := c.ExpiresAt.Time
 				cv.ExpiresAt = &t
+			}
+			if c.Cycle == store.CycleMonthly && c.CycleAnchor > 0 {
+				next := time.Unix(c.CycleAnchor, 0).In(time.Local).AddDate(0, 1, 0)
+				cv.CycleResetAt = &next
 			}
 			if host != "" {
 				target := xray.LinkTarget{Host: host, Port: linkPort(in, globalPort)}
@@ -542,6 +550,8 @@ type clientReq struct {
 	ExpiresAt   string `json:"expires_at"`
 	ClearExpiry bool   `json:"clear_expiry"`
 	InboundID   int64  `json:"inbound_id"`
+	// Cycle 空串表示不改动，避免只改启用状态时把周期冲掉。
+	Cycle string `json:"cycle"`
 }
 
 func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
@@ -608,6 +618,11 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, codeInternalError, "更新失败")
 		return
 	}
+	// 改完配额立刻对齐启用状态：把 200 调到 500 的用户不该还挂着「已停用」
+	// 等下一分钟的采样去纠正。
+	if _, err := s.st.SyncQuotaState(r.Context(), time.Now()); err != nil {
+		s.logger.Warn("更新后同步配额状态失败", "err", err)
+	}
 	s.audit(r, "client_update", next.Email, in.Tag)
 	ok(w, map[string]any{"apply": s.applyXray(r.Context())})
 }
@@ -646,8 +661,14 @@ func (s *Server) handleResetClientTraffic(w http.ResponseWriter, r *http.Request
 		fail(w, http.StatusInternalServerError, codeInternalError, "重置失败")
 		return
 	}
+	// 重置的目的就是让用户重新能用。因超额被停用的账号如果不同步过来，
+	// 会停在「流量显示 0、状态还是已停用、实际连不上」的死角。
+	if _, err := s.st.SyncQuotaState(r.Context(), time.Now()); err != nil {
+		s.logger.Warn("重置后同步配额状态失败", "err", err)
+	}
 	s.audit(r, "client_reset", c.Email, "")
-	ok(w, nil)
+	// 配额恢复后要重新下发配置，否则 Xray 里仍然没有这个用户
+	ok(w, map[string]any{"apply": s.applyXray(r.Context())})
 }
 
 func (s *Server) buildClient(ctx context.Context, req clientReq, in *store.Inbound, prev *store.Client) (*store.Client, error) {
@@ -706,6 +727,21 @@ func (s *Server) buildClient(ctx context.Context, req clientReq, in *store.Inbou
 	}
 	if req.Enabled != nil {
 		c.Enabled = *req.Enabled
+	}
+	// 周期只在真的变化时才动 anchor：否则每次改配额都把周期起点冲成
+	// 「本月 1 号」，跨月后用户会发现这个月怎么没清零。
+	if req.Cycle != "" && req.Cycle != c.Cycle {
+		switch req.Cycle {
+		case "none", store.CycleMonthly:
+			c.Cycle = req.Cycle
+			if req.Cycle == store.CycleMonthly {
+				// 以本月 1 号为起点：用户说「每月」时想的是自然月，
+				// 不是「从今天起每 30 天」。
+				c.CycleAnchor = store.MonthStart(time.Now()).Unix()
+			}
+		default:
+			return nil, errors.New("流量周期只能是 none（一次性）或 monthly（每月重置）")
+		}
 	}
 	if req.ExpiresAt != "" {
 		t, err := time.Parse(time.RFC3339, req.ExpiresAt)
@@ -1013,10 +1049,35 @@ func (s *Server) CollectTraffic(ctx context.Context) error {
 		}
 	}
 
-	// 超额/过期用户自动禁用；有变化就重建配置，让限制真正生效
-	if n, err := s.st.AutoDisableExhausted(ctx); err == nil && n > 0 {
-		s.logger.Info("自动禁用超额用户", "count", n)
+	// 配额状态与实际用量对齐（超额停用 / 过期停用 / 调大配额后恢复）；
+	// 有变化就重建配置，让限制真正生效
+	if n, err := s.st.SyncQuotaState(ctx, time.Now()); err == nil && n > 0 {
+		s.logger.Info("用户配额状态已更新", "count", n)
 		s.applyXray(ctx)
+	}
+	return nil
+}
+
+// RolloverTraffic 按自然月重置流量。后台每分钟调一次，只有跨月那一刻才真正动手。
+//
+// 放在 CollectTraffic 之外，是因为它不依赖 Xray：内核没装、没启动、
+// stats 查询失败都不该影响「这个月该清零」这件事。
+func (s *Server) RolloverTraffic(ctx context.Context) error {
+	now := time.Now()
+	n, err := s.st.RolloverTraffic(ctx, now)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return nil
+	}
+	s.logger.Info("按自然月重置流量", "count", n, "month", now.Format("2006-01"))
+	// 后台任务没有 http.Request，直接落审计：用户查日志时得能看到
+	// 「1 号那天的清零是谁干的」。
+	_ = s.st.Audit(ctx, "system", "client_cycle_reset", "clients",
+		fmt.Sprintf("自然月重置：%d 个用户", n), "")
+	if res := s.applyXray(ctx); !res.OK {
+		s.logger.Warn("重置后下发配置失败", "msg", res.Message)
 	}
 	return nil
 }
