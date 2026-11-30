@@ -453,7 +453,15 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		}
 		// 前端需要知道后缀才能拼接口地址。用 <meta> 而不是内联 <script>：
 		// CSP 里 script-src 只允许 'self'，内联脚本会被直接拦掉。
-		meta := []byte(`<meta name="pv-base" content="/` + base + `">`)
+		//
+		// 后缀为空时必须注入空串，不能注入 "/"：那会让前端拼出
+		// "//api/v1/..."，而 "//" 开头在浏览器里是协议相对 URL，
+		// 主机名会变成 "api"，整个面板所有接口全打空。
+		prefix := ""
+		if base != "" {
+			prefix = "/" + base
+		}
+		meta := []byte(`<meta name="pv-base" content="` + prefix + `">`)
 		raw = bytes.ReplaceAll(raw, []byte("</head>"), append(meta, []byte("</head>")...))
 
 		q := []byte("?v=" + version.Version)

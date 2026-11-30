@@ -42,6 +42,46 @@ func TestStaticIndexVersioned(t *testing.T) {
 	}
 }
 
+// 首页注入的 pv-base 绝对不能是 "/"。
+//
+// 前端是 pvURL(path) = PV_BASE + path，pv-base 为 "/" 时会拼出 "//api/v1/..."，
+// 浏览器把 "//" 开头当成协议相对 URL，主机名变成 "api"，所有接口打空。
+// v0.4.0–v0.4.12 在 access_path 为空（默认值）时正好注入 "/"，线上表现为
+// 面板打开后一直转圈、控制台请求全打到 http://api/…。这个用例锁住它。
+func TestStaticIndexPVBaseNeverSlash(t *testing.T) {
+	cases := []struct {
+		name     string
+		access   string
+		wantMeta string
+	}{
+		{"无后缀", "", `content=""`},
+		{"有后缀", "panel", `content="/panel"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStaticServer(t)
+			s.setAccessPath(tc.access)
+
+			rec := httptest.NewRecorder()
+			s.handleStatic(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("状态码 = %d", rec.Code)
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, `name="pv-base"`) {
+				t.Fatal("首页缺少 pv-base")
+			}
+			if !strings.Contains(body, tc.wantMeta) {
+				t.Fatalf("pv-base 期望 %s，实际页面为:\n%s", tc.wantMeta, body)
+			}
+			// 兜底断言：任何以 "/" 结尾的取值都会让前端拼出 "//"。
+			if strings.Contains(body, `content="/"`) {
+				t.Fatal(`pv-base 不能是 "/"，会让前端拼出协议相对 URL "//api/..."`)
+			}
+		})
+	}
+}
+
 // 脚本走回源校验：带 ETag，命中时返回 304。
 func TestStaticAssetETag(t *testing.T) {
 	s := newStaticServer(t)

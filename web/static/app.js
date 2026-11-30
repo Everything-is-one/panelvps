@@ -6,7 +6,11 @@
 
 // PV_BASE 是「访问后缀」，由 index.html 里的 <meta name="pv-base"> 注入。
 // 启用后面板只认 /<后缀>/... ，接口与静态资源都得带上它。
-const PV_BASE = (document.querySelector('meta[name="pv-base"]') || {}).content || "";
+//
+// 结尾斜杠必须去掉：留着会拼出 "//api/v1/..."，而 "//" 开头在浏览器里是
+// 协议相对 URL，主机名会变成 "api"，所有请求打空。（v0.4.0–v0.4.12 的服务端
+// 在后缀为空时正好注入 "/"，就是踩的这个坑。）
+const PV_BASE = ((document.querySelector('meta[name="pv-base"]') || {}).content || "").replace(/\/+$/, "");
 
 // 拼接带访问后缀的绝对路径。
 function pvURL(path) {
