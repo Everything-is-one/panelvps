@@ -1847,12 +1847,20 @@ function renderUsersView(root) {
 
         rows.push(el("tr", {}, [
           el("td", {}, [
-            el("div", { class: "app-name", text: c.email }),
-            el("div", { class: "mono muted", text: c.secret.slice(0, 16) + (c.secret.length > 16 ? "…" : "") }),
+            el("div", { class: "app-name", text: c.email, title: c.email }),
+            el("div", {
+              class: "mono muted",
+              text: c.secret.slice(0, 16) + (c.secret.length > 16 ? "…" : ""),
+              title: c.secret,
+            }),
           ]),
           el("td", {}, [
-            el("div", { text: ib.remark || ib.tag }),
-            el("div", { class: "hint mono", text: ib.protocol.toUpperCase() + " · :" + ib.port }),
+            el("div", { text: ib.remark || ib.tag, title: ib.remark || ib.tag }),
+            el("div", {
+              class: "hint mono",
+              text: ib.protocol.toUpperCase() + " · :" + ib.port,
+              title: "入站 " + (ib.remark || ib.tag) + " · " + ib.protocol.toUpperCase() + " · 端口 " + ib.port,
+            }),
           ]),
           usedCell(c),
           expiryCell(c.expires_at),
@@ -1875,7 +1883,7 @@ function renderUsersView(root) {
     );
 
     wrap.replaceChildren(rows.length
-      ? el("table", { class: "data store-table" }, [
+      ? el("table", { class: "data store-table users-table" }, [
         el("thead", {}, [el("tr", {}, ["用户", "所属入站", "已用流量", "到期", "状态", "操作"]
           .map((h) => el("th", { text: h })))]),
         el("tbody", {}, rows),
