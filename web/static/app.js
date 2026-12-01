@@ -4263,30 +4263,46 @@ function renderStorePane(root) {
 
 // ---------- 已安装软件（dpkg 视角） ----------
 
-// 这一页回答两个答得出来的问题：这个包能不能卸、它什么时候来的。
+// 判据只有一个参照物：**面板自己是什么时候装进来的**。
 //
-// 它**不**回答「哪个是你装的」。为这个问题试过三版判据，全错在同一个地方：
-// VPS 镜像构建时 apt 就是这么跑的，命令行长这样——
+// 面板落地之前磁盘上的一切都来自镜像，不管你当时在不在场。这个时刻写在各
+// 安装产物的 btime 里（数据目录、配置文件、服务单元），是文件系统的事实，
+// 不用从 apt 日志里推断——前三版判据全败在同一点上：镜像构建脚本跑的是
 //
 //	apt-get -y install intel-microcode locales vim wget cloud-init ...
 //
-// 记录随镜像一起带到新机器上，和你自己敲的一模一样；日志里没有任何字段
-// 能区分「构建脚本」和「真人」。于是一台只装了 xray 和 vnc 的机器，列表里
-// 冒出四百多个「你装的」包。与其猜错，不如不猜——判据见 pkgmgr/classify.go。
+// 和你自己敲的逐字相同，日志里没有任何字段能区分「构建脚本」和「真人」。
 //
-// 「我装了什么」看软件商店的「已安装」：那是清单交叉比对，不靠推断。
+// 「能不能卸」和「是不是你的」这版彻底分开：面板之前就在的包（镜像自带的
+// VNC 桌面正是用户想卸的东西）照样给入口，只是降级显示、写明「面板安装前」。
 function renderPackagesPane(root) {
   const search = el("input", { placeholder: "搜索包名或说明…", style: "max-width:260px" });
-  const kindSel = select([["all", "全部"], ["running", "运行中"], ["free", "可独立卸载"], ["dep", "自动依赖"], ["system", "系统组件"]], "all");
+  const kindSel = select([["post", "面板装好后"], ["pre", "面板安装前"], ["running", "运行中"], ["all", "全部"]], "post");
   kindSel.style.maxWidth = "150px";
   const sortSel = select([["time", "按装于"], ["size", "按体积"], ["name", "按名称"]], "time");
   sortSel.style.maxWidth = "120px";
   const msg = el("div", { class: "msg" });
+  const baseLine = el("div", { class: "hint" });
   const wrap = el("div", { class: "table-wrap freeze" });
   const foot = el("div", { class: "hint", style: "margin-top:10px" });
   let all = [];
   let supported = true;
-  let counts = { free: 0, dep: 0, system: 0 };
+  let base = { at: 0, source: "" };
+  let counts = { post: 0, pre: 0, protected: 0, running: 0, dep: 0 };
+
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const fmtStamp = (sec) => {
+    const d = new Date(sec * 1000);
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate())
+      + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+  };
+
+  // 把分界线写成人能核对的一句话：日期 + 这个时间是哪儿读出来的。
+  const paintBase = () => {
+    baseLine.textContent = base.at
+      ? "面板装于 " + fmtStamp(base.at) + "（取自" + (base.source || "安装产物") + "的创建时间）。这个时间之前就在磁盘上的包，一律算「面板安装前」——镜像构建那批 apt 命令和你敲的逐字相同，日志里分不出来。"
+      : "查不到面板的安装时间（数据目录、配置文件、服务单元都读不到时间戳），已把全部包按「面板安装前」处理。";
+  };
 
   // 装于时间只在 dpkg 日志里有记录时才是非零；查不到的排到最后，
   // 别让它们插进时间线中间，看着像是某个具体日子装的。
@@ -4299,14 +4315,17 @@ function renderPackagesPane(root) {
   const view = () => {
     const q = search.value.trim().toLowerCase();
     let items = all.filter((p) => !q || (p.name + " " + p.summary).toLowerCase().includes(q));
-    if (kindSel.value === "running") items = items.filter((p) => p.running);
-    else if (kindSel.value !== "all") items = items.filter((p) => p.kind === kindSel.value);
+    switch (kindSel.value) {
+      case "post": items = items.filter((p) => p.era === "post"); break;
+      case "pre": items = items.filter((p) => p.era !== "post"); break;
+      case "running": items = items.filter((p) => p.running); break;
+    }
     if (sortSel.value === "name") return items.slice().sort((a, b) => a.name.localeCompare(b.name));
     if (sortSel.value === "size") return items.slice().sort((a, b) => (b.size_kb - a.size_kb) || a.name.localeCompare(b.name));
     return items.slice().sort(byTime);
   };
 
-  // 系统组件按原因细分标签：库和「Priority: required」都是 system，
+  // 禁卸的包按原因细分标签：库和「Priority: required」都是禁卸，
   // 但读者关心的是哪一种。
   const sysLabel = (p) => {
     const w = p.protected || "";
@@ -4316,34 +4335,60 @@ function renderPackagesPane(root) {
     return "系统组件";
   };
 
-  // 副行只放一行字：系统包写「为什么不能卸」，其余写「装于哪天」。
+  // 副行一行字：禁卸的写理由，其余写装于哪天。
   const subText = (p) => {
-    if (p.kind === "system") return p.protected || "系统组件";
+    if (p.removable === false) return p.protected || "系统组件";
     const at = p.installed_at ? "装于 " + fmtDate(new Date(p.installed_at * 1000)) : "装于时间未知（日志已轮转）";
-    return p.kind === "dep" ? "自动依赖 · " + at : at;
+    return p.kind === "dep" ? at + " · 自动依赖" : at;
+  };
+
+  const actCell = (p) => {
+    // 硬闸：Essential / required / 当前内核 / 库 / 黑名单。禁卸理由放 title。
+    if (p.removable === false) return el("td", { title: p.protected || "" }, [badge(sysLabel(p), "muted")]);
+    // 面板安装前就在的包：能卸，但入口降一级——它不是用户装的东西。
+    if (p.era !== "post") {
+      return el("td", {}, [el("button", {
+        class: "link quiet", text: "仍要卸载",
+        title: "面板安装前就在这个系统里。卸之前先看清连带清单。",
+        onclick: () => purgeDialog(p.name, load),
+      })]);
+    }
+    return el("td", {}, [el("button", { class: "link danger", text: "卸载", onclick: () => purgeDialog(p.name, load) })]);
   };
 
   const paint = () => {
     const items = view();
     if (!items.length) {
-      wrap.replaceChildren(el("div", { class: "empty" }, [
-        el("div", { text: search.value.trim() ? "没有匹配的软件包" : "这一类里没有包" }),
-        kindSel.value !== "all" ? el("button", {
+      const box = [];
+      if (search.value.trim()) {
+        box.push(el("div", { text: "没有匹配的软件包" }));
+      } else if (kindSel.value === "post") {
+        // 空表是正确答案，不是故障：得把话说清楚，否则看着像页面坏了。
+        box.push(el("div", { text: base.at
+          ? "面板装好以来，系统里没有通过 apt / dpkg 新增过任何软件包。"
+          : "读不到面板的安装时间，暂时没有能归到「面板装好后」的包。" }));
+        box.push(el("div", { class: "hint", style: "margin-top:8px", text: "Xray 这类从商店装的程序是直接下载的二进制，不进 dpkg，本来就不在这张表里。" }));
+        box.push(el("div", { class: "row", style: "justify-content:center;margin-top:12px" }, [
+          el("button", { class: "ghost", text: "看全部 " + all.length + " 个包", onclick: () => { kindSel.value = "all"; paint(); } }),
+          el("button", { class: "ghost", text: "看运行中的 " + counts.running + " 个", onclick: () => { kindSel.value = "running"; paint(); } }),
+        ]));
+      } else {
+        box.push(el("div", { text: "这一类里没有包" }));
+        box.push(el("button", {
           class: "ghost", text: "查看全部软件包", style: "margin-top:10px",
           onclick: () => { kindSel.value = "all"; paint(); },
-        }) : null,
-      ]));
+        }));
+      }
+      wrap.replaceChildren(el("div", { class: "empty" }, box));
       foot.textContent = "";
       return;
     }
+
     const rows = items.map((p) => {
-      const isSystem = p.kind === "system";
-      // 系统组件只挂一个灰标签，理由放在 title 和副行里；其余都给卸载入口。
-      const actCell = isSystem
-        ? el("td", { title: p.protected || "" }, [badge(sysLabel(p), "muted")])
-        : el("td", {}, [el("button", { class: "link danger", text: "卸载", onclick: () => purgeDialog(p.name, load) })]);
+      const locked = p.removable === false;
+      const old = !locked && p.era !== "post";
       const sub = subText(p);
-      return el("tr", { class: isSystem ? "pkg-row-off" : "" }, [
+      return el("tr", { class: locked ? "pkg-row-off" : (old ? "pkg-row-old" : "") }, [
         el("td", {}, [
           el("div", { class: "pkg-name", title: p.running ? p.name + "（有进程正在运行）" : p.name }, [
             // 绿点 = 此刻有进程从这个包跑着。全表唯一不靠推断的判断依据。
@@ -4357,7 +4402,7 @@ function renderPackagesPane(root) {
         el("td", { class: "sub", title: p.summary || "" }, [
           el("div", { class: "clamp2", text: p.summary || "—" }),
         ]),
-        actCell,
+        actCell(p),
       ]);
     });
 
@@ -4368,10 +4413,10 @@ function renderPackagesPane(root) {
     ]));
 
     const sum = items.reduce((n, p) => n + p.size_kb, 0);
-    let txt = "共 " + all.length + " 个：可独立卸载 " + counts.free + " · 自动依赖 " + counts.dep
-      + " · 系统组件 " + counts.system;
-    if (items.length !== all.length) txt += "（当前显示 " + items.length + " 个）";
-    foot.textContent = txt + " · 本页合计约 " + fmtBytes(sum * 1024);
+    let txt = "共 " + all.length + " 个 · 面板装好后 " + counts.post + " 个 · 面板安装前 " + counts.pre + " 个";
+    if (counts.protected) txt += "（其中禁卸 " + counts.protected + " 个）";
+    if (items.length !== all.length) txt += " · 当前显示 " + items.length + " 个";
+    foot.textContent = txt + " · 本页合计 " + fmtBytes(sum * 1024);
   };
 
   const load = async () => {
@@ -4379,9 +4424,11 @@ function renderPackagesPane(root) {
       const d = await api("GET", "/api/v1/packages");
       all = d.items || [];
       supported = d.supported !== false;
-      counts = d.counts || { free: 0, dep: 0, system: 0 };
+      base = d.baseline || { at: 0, source: "" };
+      counts = d.counts || { post: 0, pre: 0, protected: 0, running: 0, dep: 0 };
       msg.className = supported ? "msg" : "msg err";
       msg.textContent = supported ? "" : (d.reason || "当前系统不支持包管理");
+      paintBase();
       paint();
     } catch (e) {
       msg.className = "msg err";
@@ -4394,8 +4441,8 @@ function renderPackagesPane(root) {
   sortSel.addEventListener("change", paint);
 
   root.replaceChildren(card("已安装软件", [
-    el("div", { class: "hint", text: "dpkg 里的全部软件包。装于时间来自 dpkg 日志——同一批装进来的会显示同一天。面板不判断「哪个是你装的」：镜像构建时的 apt 记录会随镜像带过来，命令行和你自己敲的一模一样，日志里区分不了；商店装的软件看「商店」页签的「已安装」。" }),
-    el("div", { class: "hint", text: "绿点 = 此刻有进程正从这个包跑着，全表唯一不靠推断的判断。卸载前先跑一次模拟，把会连带删掉的包摊开；系统必需包、库文件、内核、SSH 一律灰化禁卸。" }),
+    baseLine,
+    el("div", { class: "hint", text: "绿点 = 此刻有进程正从这个包跑着。卸载前先跑一次模拟，把会连带删掉的包摊开——镜像自带的桌面环境也能卸，只是先看清连带清单；系统必需包、库文件、内核、SSH 一律禁卸。" }),
     el("div", { class: "row wrap toolbar" }, [search, kindSel, sortSel,
       el("div", { class: "spacer" }),
       el("button", { class: "ghost", text: "刷新", onclick: load })]),

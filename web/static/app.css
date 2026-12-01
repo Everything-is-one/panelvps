@@ -389,6 +389,10 @@ button.link {
 }
 button.link:hover { background: none; box-shadow: none; text-decoration: underline; text-underline-offset: 2px; }
 button.link.danger { color: var(--danger); }
+/* 面板安装前就在的包用这一档：能卸，但不该和「你装的」一样抢眼——
+ * 一张四百行的表铺满强调色链接，等于什么都没强调。 */
+button.link.quiet { color: var(--muted); font-weight: 400; }
+button.link.quiet:hover { color: var(--danger); }
 
 /* 小号按钮：表格行内、终端状态行这类「辅助动作」用。
  * 38px 的实心块紧挨着一行 13px 的文字会抢走全部视觉重量。 */
@@ -812,6 +816,9 @@ table.pkg-table .pkg-sub { white-space: nowrap; overflow: hidden; text-overflow:
 /* 系统组件 / 库：没有卸载按钮，视觉上先退一步，
  * 否则一眼扫过去和能卸的没区别，人会以为按钮只是没渲染出来。 */
 table.pkg-table tr.pkg-row-off .pkg-name { color: var(--muted); font-weight: 400; }
+/* 面板安装前就在的包：包名退到次要色，但入口还在（「仍要卸载」）。
+ * 镜像自带的桌面环境正是用户想卸的东西，不能像硬闸那样直接灰死。 */
+table.pkg-table tr.pkg-row-old .pkg-name { color: var(--text-2); }
 
 /* 卸载确认弹窗里的「连带删除」清单：包名等宽、可换行、限高滚动。
  * 卸桌面环境时这里是几十个包，不设上限会把弹窗撑到屏幕外。 */

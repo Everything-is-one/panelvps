@@ -26,28 +26,41 @@ func (s *Server) handlePackageList(w http.ResponseWriter, r *http.Request) {
 			"reason": pkgmgr.ErrUnsupported.Error()})
 		return
 	}
-	items, err := pkgmgr.List(r.URL.Query().Get("q"))
+	// 面板安装时刻是这张表的分界线：之前的一切来自镜像，不是你装的。
+	base := pkgmgr.DetectBaseline()
+	items, err := pkgmgr.List(r.URL.Query().Get("q"), base.At)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, codeInternalError, err.Error())
 		return
 	}
-	// 三类分开计数：界面上「可卸载 N 个 / 自动依赖 M 个 / 系统组件 K 个」
-	// 比一个总数有用得多——用户要的是「哪个能删」。
-	var totalKB, freeKB int64
-	counts := map[string]int{"free": 0, "dep": 0, "system": 0}
+	// 按「面板前 / 面板后 / 禁卸」分开计数——用户要的是「我装的那几个在哪」。
+	var totalKB, postKB int64
+	counts := map[string]int{"post": 0, "pre": 0, "protected": 0, "running": 0, "dep": 0}
 	for _, p := range items {
 		totalKB += p.SizeKB
-		counts[string(p.Kind)]++
-		if p.Kind == pkgmgr.KindFree {
-			freeKB += p.SizeKB
+		if p.Era == pkgmgr.EraPost {
+			counts["post"]++
+			postKB += p.SizeKB
+		} else {
+			counts["pre"]++
+		}
+		if !p.Removable {
+			counts["protected"]++
+		}
+		if p.Running {
+			counts["running"]++
+		}
+		if p.Kind == pkgmgr.KindDep {
+			counts["dep"]++
 		}
 	}
 	ok(w, map[string]any{
 		"items":     items,
 		"supported": true,
+		"baseline":  base,
 		"counts":    counts,
 		"total_kb":  totalKB,
-		"free_kb":   freeKB,
+		"post_kb":   postKB,
 		"count":     len(items),
 	})
 }

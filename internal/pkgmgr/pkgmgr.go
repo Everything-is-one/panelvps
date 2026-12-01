@@ -47,15 +47,20 @@ type Package struct {
 	// 都会要求额外确认，面板直接不给入口。
 	Essential bool `json:"essential,omitempty"`
 	// InstalledAt 是该包首次出现在磁盘上的时间（unix 秒，0 表示日志里查不到）。
-	// 只用于界面上显示「装于 X」，**不参与**判定——时间说明不了是谁要的。
+	// 它和面板安装时刻一比，就是「你装的」与「镜像自带的」的分界。
 	InstalledAt int64 `json:"installed_at,omitempty"`
 	// Section 是 dpkg 的软件分类（libs / admin / editors…）。库文件永远不会
 	// 被算作「你装的」，见 isLibrarySection。
 	Section string `json:"section,omitempty"`
-	// Kind 是「能不能卸」：free（普通软件）/ dep（自动依赖）/ system（系统
-	// 组件，禁卸）。面板不判断「谁装的」——那件事在日志里查不出来，理由见
-	// classify.go 顶部。
+	// Era 表示这个包出现在面板安装时刻之前还是之后：post（面板装好后新增，
+	// 即「你装的」）/ pre（镜像自带）/ unknown（日志已轮转，无证据）。
+	Era Era `json:"era"`
+	// Kind 是「能不能卸」：free（面板后新增的普通软件）/ dep（面板后新增的
+	// 自动依赖）/ system（面板之前就在，或命中硬闸）。三档都可卸，硬闸除外。
 	Kind Kind `json:"kind"`
+	// Removable 是服务端闸门的最终结论：false 表示命中硬闸（Essential、
+	// required、当前内核、黑名单、库文件），接口也会拒。Kind 只影响展示。
+	Removable bool `json:"removable"`
 	// Manual 表示 apt 没有把它标成自动安装。注意它并不等于「用户装的」：
 	// 装机时 debootstrap 直接用 dpkg 解包、不走 apt，那些基础包同样没有
 	// auto 标记。判定只看 Kind。
@@ -117,8 +122,9 @@ var hardProtected = map[string]string{
 // installRoot 可被测试替换，避免单测碰到真实 /var/lib。
 var installRoot = "/"
 
-// List 返回全部已安装包。q 非空时按包名 / 说明做包含匹配。
-func List(q string) ([]Package, error) {
+// List 返回全部已安装包。q 非空时按包名 / 说明做包含匹配，base 是面板安装
+// 时刻（unix 秒，0 表示探不到，此时全部按「面板之前」处理）。
+func List(q string, base int64) ([]Package, error) {
 	if runtime.GOOS != "linux" {
 		return nil, ErrUnsupported
 	}
@@ -143,7 +149,7 @@ func List(q string) ([]Package, error) {
 		}
 		p.InstalledAt = times[p.Name]
 		p.Running = running[p.Name]
-		res = append(res, applyClass(p, auto[p.Name], kernel))
+		res = append(res, applyClass(p, auto[p.Name], kernel, base))
 	}
 	// 体积降序：想看「谁在吃磁盘」时不用再排一次。
 	sort.Slice(res, func(i, j int) bool {
@@ -278,9 +284,10 @@ func Preview(name string) (*PurgePreview, error) {
 	if err := validName(name); err != nil {
 		return nil, err
 	}
-	// 系统组件就别往下走了：必需的、库、内核、SSH 一律不给卸。
+	// 命中硬闸的（必需的、库、内核、SSH）就别往下走了。注意「面板安装前
+	// 就在」不在此列：镜像自带的 VNC 桌面正是用户想卸的东西，照常放行。
 	// 放在 apt 模拟之前，省掉几秒钟的 Reading package lists。
-	if p, ok := classifyByName(name); ok && p.Kind == KindSystem {
+	if p, ok := classifyByName(name); ok && !p.Removable {
 		return &PurgePreview{Package: name, Blocked: p.Protected + "。已阻止。"}, nil
 	}
 	out, err := exec.Command("apt-get", "-s", "purge", name).CombinedOutput()
@@ -464,7 +471,7 @@ func Purge(ctx context.Context, name string, autoRemove bool, log func(string)) 
 		return err
 	}
 	// 与 Preview 同一道闸：接口可以被直接调用，不能指望前端一定灰化过。
-	if p, ok := classifyByName(name); ok && p.Kind == KindSystem {
+	if p, ok := classifyByName(name); ok && !p.Removable {
 		return fmt.Errorf("拒绝卸载 %s：%s", name, p.Protected)
 	}
 	if why, ok := hardProtected[name]; ok {

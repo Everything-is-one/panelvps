@@ -82,43 +82,73 @@ func TestIsLibrarySection(t *testing.T) {
 	}
 }
 
-// 分类只看「能不能卸」，不看「谁装的」——后者在日志里查不出来，
-// 见 classify.go 顶部的三段弯路。
+// 分界线的核心：面板安装时刻之前的一切都来自镜像，不是你装的。
+func TestEraOf(t *testing.T) {
+	base := time.Date(2026, 11, 28, 21, 3, 41, 0, time.Local).Unix()
+	cases := []struct {
+		name        string
+		installedAt int64
+		base        int64
+		want        Era
+	}{
+		{"镜像构建 2025-08-10", time.Date(2025, 8, 10, 0, 0, 0, 0, time.Local).Unix(), base, EraPre},
+		{"面板前一刻", base - 1, base, EraPre},
+		{"面板同一秒", base, base, EraPost},
+		{"面板之后装的 vnc", base + 600, base, EraPost},
+		{"日志已轮转", 0, base, EraUnknown},
+		{"探不到面板时间", base + 600, 0, EraUnknown},
+	}
+	for _, c := range cases {
+		if got := eraOf(c.installedAt, c.base); got != c.want {
+			t.Errorf("%s: era=%q，期望 %q", c.name, got, c.want)
+		}
+	}
+}
+
+// 分类先看能不能卸（硬闸），再看是不是面板之后装的。
 func TestApplyClass(t *testing.T) {
+	base := time.Date(2026, 11, 28, 21, 3, 41, 0, time.Local).Unix()
+	pre := time.Date(2025, 8, 10, 0, 0, 0, 0, time.Local).Unix()
+	post := base + 3600
 	cases := []struct {
 		name     string
 		pkg      Package
 		auto     bool
 		wantKind Kind
+		wantEra  Era
 		wantProt bool
 	}{
-		// 库文件：不管是谁装的，都不给卸载入口。
-		{"locales", Package{Name: "locales", Priority: "optional", Section: "libs"}, false, KindSystem, true},
-		{"libssl3", Package{Name: "libssl3", Priority: "optional", Section: "libs"}, false, KindSystem, true},
-		{"libsystemd-shared", Package{Name: "libsystemd-shared", Priority: "optional", Section: "libs"}, false, KindSystem, true},
-		{"libgnutls30", Package{Name: "libgnutls30", Priority: "optional", Section: "libs"}, false, KindSystem, true},
+		// 库文件：不管是谁装的、什么时候来的，都不给卸载入口。
+		{"locales", Package{Name: "locales", Priority: "optional", Section: "libs", InstalledAt: pre}, false, KindSystem, EraPre, true},
+		{"libssl3", Package{Name: "libssl3", Priority: "optional", Section: "libs", InstalledAt: pre}, false, KindSystem, EraPre, true},
 
-		// 普通软件：可卸。vim 是镜像自带的，但它确实能被卸掉，
-		// 面板说「这是系统组件」才是撒谎。
-		{"vim", Package{Name: "vim", Priority: "optional", Section: "editors"}, false, KindFree, false},
-		{"tigervnc", Package{Name: "tigervnc-standalone-server", Priority: "optional", Section: "net"}, false, KindFree, false},
-		{"wget", Package{Name: "wget", Priority: "optional", Section: "web"}, false, KindFree, false},
+		// 镜像自带的普通软件：算「面板之前」，但仍然可卸——用户要卸的
+		// VNC 桌面正是这一类。
+		{"vim", Package{Name: "vim", Priority: "optional", Section: "editors", InstalledAt: pre}, false, KindSystem, EraPre, false},
+		{"tigervnc", Package{Name: "tigervnc-standalone-server", Priority: "optional", Section: "net", InstalledAt: pre}, false, KindSystem, EraPre, false},
+		{"wget", Package{Name: "wget", Priority: "optional", Section: "web", InstalledAt: pre}, false, KindSystem, EraPre, false},
+		// 日志轮转掉了：没有证据，同样不算用户的。
+		{"cloud-init", Package{Name: "cloud-init", Priority: "optional", Section: "admin"}, false, KindSystem, EraUnknown, false},
 
-		// 自动依赖：可卸，但界面上要标出来——它多半跟着主包走。
-		{"xserver-xorg-core", Package{Name: "xserver-xorg-core", Priority: "optional", Section: "x11"}, true, KindDep, false},
+		// 面板装好之后新增的，才是「你装的」。
+		{"post 普通软件", Package{Name: "htop", Priority: "optional", Section: "utils", InstalledAt: post}, false, KindFree, EraPost, false},
+		{"post 自动依赖", Package{Name: "xserver-xorg-core", Priority: "optional", Section: "x11", InstalledAt: post}, true, KindDep, EraPost, false},
 
-		// 硬闸与分类无关。
-		{"Essential", Package{Name: "bash", Priority: "required", Essential: true, Section: "shells"}, false, KindSystem, true},
-		{"SSH 服务端", Package{Name: "openssh-server", Priority: "optional", Section: "net"}, false, KindSystem, true},
-		{"当前内核", Package{Name: "linux-image-6.1.0-31-amd64", Priority: "optional", Section: "kernel"}, false, KindSystem, true},
+		// 硬闸与时间无关。
+		{"Essential", Package{Name: "bash", Priority: "required", Essential: true, Section: "shells", InstalledAt: post}, false, KindSystem, EraPost, true},
+		{"SSH 服务端", Package{Name: "openssh-server", Priority: "optional", Section: "net", InstalledAt: post}, false, KindSystem, EraPost, true},
+		{"当前内核", Package{Name: "linux-image-6.1.0-31-amd64", Priority: "optional", Section: "kernel", InstalledAt: post}, false, KindSystem, EraPost, true},
 	}
 	for _, c := range cases {
-		got := applyClass(c.pkg, c.auto, "6.1.0-31-amd64")
-		if got.Kind != c.wantKind {
-			t.Errorf("%s: kind=%q，期望 %q（%s）", c.name, got.Kind, c.wantKind, got.Protected)
+		got := applyClass(c.pkg, c.auto, "6.1.0-31-amd64", base)
+		if got.Kind != c.wantKind || got.Era != c.wantEra {
+			t.Errorf("%s: kind=%q era=%q，期望 kind=%q era=%q", c.name, got.Kind, got.Era, c.wantKind, c.wantEra)
 		}
 		if (got.Protected != "") != c.wantProt {
 			t.Errorf("%s: protected=%q，期望有值=%v", c.name, got.Protected, c.wantProt)
+		}
+		if got.Removable == c.wantProt {
+			t.Errorf("%s: removable=%v，与 protected 矛盾", c.name, got.Removable)
 		}
 	}
 }
@@ -152,5 +182,27 @@ func TestParseDpkgListLegacy(t *testing.T) {
 	pkgs := parseDpkgList(out)
 	if len(pkgs) != 1 || pkgs[0].Section != "" || pkgs[0].Essential {
 		t.Fatalf("旧格式解析错误: %+v", pkgs)
+	}
+}
+
+// btime 是主证据，mtime 只是兜底；两种 stat 输出都要解析对。
+func TestParseStatOutput(t *testing.T) {
+	want := time.Date(2026, 11, 28, 21, 3, 41, 0, time.Local).Unix()
+	cases := []struct {
+		name string
+		out  string
+		at   int64
+		ok   bool
+	}{
+		{"ext4 btime", "2026-11-28 21:03:41.123456789 +0800\t1700000000\n", want, true},
+		{"btime 不可用退回 mtime", "-\t1700000000\n", 1700000000, true},
+		{"路径不存在", "", 0, false},
+		{"两列都没有", "-\t-\n", 0, false},
+	}
+	for _, c := range cases {
+		at, ok := parseStatOutput(c.out)
+		if ok != c.ok || at != c.at {
+			t.Errorf("%s: (%d,%v)，期望 (%d,%v)", c.name, at, ok, c.at, c.ok)
+		}
 	}
 }
