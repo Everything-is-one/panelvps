@@ -762,6 +762,61 @@ table.users-table td.mono { white-space: normal; }
   table.users-table th:nth-child(6) { width: 24%; }
 }
 
+/* 软件管理页签：商店 / 已安装软件。
+ * 用分段控件而不是两个 tab 页：两者是同一件事的两个视角（装 / 卸），
+ * 分段控件能同时亮出「还有另一半」，tab 会让人以为只有一个页面。 */
+.seg-wrap { margin-bottom: 12px; }
+.seg {
+  display: inline-flex; gap: 2px; padding: 3px;
+  background: var(--surface-3); border-radius: 10px;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.seg button {
+  height: 30px; padding: 0 14px; border: 0; border-radius: 8px;
+  background: none; box-shadow: none;
+  color: var(--muted); font-size: 13.5px; font-weight: 500;
+}
+.seg button:hover { background: rgba(15, 23, 41, .04); color: var(--text-2); box-shadow: none; }
+.seg button.on {
+  background: var(--surface); color: var(--text);
+  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--border);
+}
+
+/* 已安装软件表：包名 / 版本 / 占用 / 说明 / 操作。
+ * 包名最长（libxfce4panel-2.0-dev 这种），说明吃剩余宽度，
+ * 版本与体积按内容收窄，操作列只放一个「卸载」。 */
+table.pkg-table { margin-top: 6px; table-layout: fixed; }
+table.pkg-table th:nth-child(1) { width: 25%; }
+table.pkg-table th:nth-child(2) { width: 15%; }
+table.pkg-table th:nth-child(3) { width: 10%; }
+table.pkg-table th:nth-child(4) { width: auto; }
+table.pkg-table th:nth-child(5) { width: 84px; text-align: right; }
+table.pkg-table td { vertical-align: middle; }
+table.pkg-table td:nth-child(5) { text-align: right; padding-left: 0; }
+table.pkg-table .pkg-name {
+  font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+table.pkg-table td.mono {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+table.pkg-table td .hint { margin-top: 2px; font-size: 12px; }
+
+/* 卸载确认弹窗里的「连带删除」清单：包名等宽、可换行、限高滚动。
+ * 卸桌面环境时这里是几十个包，不设上限会把弹窗撑到屏幕外。 */
+.purge-list {
+  display: flex; flex-wrap: wrap; gap: 6px;
+  margin-top: 8px; max-height: 168px; overflow-y: auto;
+  padding: 10px; border-radius: var(--radius-sm);
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.purge-chip {
+  font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+  padding: 2px 7px; border-radius: var(--radius-xs);
+  background: var(--surface); color: var(--text-2);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+  white-space: nowrap;
+}
+
 /* 软件 logo：品牌色圆角瓷片 + 白色线性图形，统一 36px。
  * 整列同宽，扫视时行首是一条整齐的色带，比纯文字列表好认得多。 */
 .app-logo { display: block; flex: 0 0 auto; border-radius: 10px; overflow: hidden; }
@@ -925,6 +980,11 @@ table.files tr.row-up td { padding-top: 10px; padding-bottom: 10px; background: 
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .top-val { font-size: 13px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+/* 进程行右侧的「卸载」：平时半透明不抢注意力，悬停整行时提亮。
+ * 内存浮层是「看构成」的地方，一进来就排五个红色按钮会把读数压没。 */
+.top-tail { display: flex; align-items: baseline; gap: 8px; flex: 0 0 auto; }
+.top-act { font-size: 12px; opacity: .45; transition: opacity .12s; }
+.top-row:hover .top-act, .top-act:focus-visible { opacity: 1; }
 .top-track { height: 4px; border-radius: 999px; background: var(--surface-3); margin-top: 5px; overflow: hidden; }
 .top-track i { display: block; height: 100%; border-radius: 999px; background: var(--accent); }
 .top-sub { margin-top: 3px; font-size: 11.5px; color: var(--muted-2); font-variant-numeric: tabular-nums; }

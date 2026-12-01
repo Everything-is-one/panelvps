@@ -326,6 +326,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/store/{slug}/install", s.requireAuth(s.handleStoreInstall))
 	s.mux.HandleFunc("POST /api/v1/store/{slug}/uninstall", s.requireAuth(s.handleStoreUninstall))
 
+	// 系统软件包（商店清单之外的已安装软件）
+	s.mux.HandleFunc("GET /api/v1/packages", s.requireAuth(s.handlePackageList))
+	s.mux.HandleFunc("GET /api/v1/packages/owner", s.requireAuth(s.handlePackageOwner))
+	s.mux.HandleFunc("GET /api/v1/packages/{name}/preview", s.requireAuth(s.handlePackagePreview))
+	s.mux.HandleFunc("POST /api/v1/packages/{name}/uninstall", s.requireAuth(s.handlePackagePurge))
+
 	// 备份
 	s.mux.HandleFunc("GET /api/v1/backups", s.requireAuth(s.handleBackupList))
 	s.mux.HandleFunc("POST /api/v1/backups", s.requireAuth(s.handleBackupCreate))

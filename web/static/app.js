@@ -282,13 +282,22 @@ async function fetchTop(kind) {
   return data;
 }
 
-function topTipRow(name, value, ratio, sub) {
+// pid 非空时这一行挂一个「卸载」：看到某个进程吃内存，最自然的下一步就是
+// 「这东西能删吗」。反查包名交给后端（/proc/<pid>/exe → dpkg -S），
+// 前端只负责把 PID 递过去。
+function topTipRow(name, value, ratio, sub, pid) {
   const fill = el("i");
   fill.style.width = Math.max(2, Math.min(100, ratio)) + "%";
+  const act = pid ? el("button", {
+    class: "link top-act",
+    text: "卸载",
+    title: "查出这个进程属于哪个软件包并卸载",
+    onclick: (e) => { e.stopPropagation(); purgeByPid(pid, name); },
+  }) : null;
   return el("div", { class: "top-row" }, [
     el("div", { class: "top-row-main" }, [
       el("span", { class: "top-name", text: name, title: name }),
-      el("span", { class: "top-val", text: value }),
+      el("span", { class: "top-tail" }, [act, el("span", { class: "top-val", text: value })]),
     ]),
     el("div", { class: "top-track" }, [fill]),
     sub ? el("div", { class: "top-sub", text: sub }) : null,
@@ -362,7 +371,7 @@ function topTipBody(kind, data) {
     if (v > max) max = v;
   }
   return items.map((it) => topTipRow(it.name, (it.cpu_pct || 0).toFixed(1) + "%", (it.cpu_pct / max) * 100,
-    "PID " + it.pid + " · 内存 " + fmtBytes(it.rss)));
+    "PID " + it.pid + " · 内存 " + fmtBytes(it.rss), it.pid));
 }
 
 // 内存构成：把「已用」再往下拆一层。
@@ -464,7 +473,7 @@ function memTipBody(data) {
   }
   for (const it of items) {
     nodes.push(topTipRow(it.name, fmtBytes(it.rss), (it.rss / max) * 100,
-      "PID " + it.pid + " · 占内存 " + (it.mem_pct || 0).toFixed(1) + "%"));
+      "PID " + it.pid + " · 占内存 " + (it.mem_pct || 0).toFixed(1) + "%", it.pid));
   }
 
   // 前 5 名之外的进程。不写这一行，用户会以为剩余的量都凭空没了。
@@ -813,7 +822,7 @@ const NAV_GROUPS = [
   ["", [["overview", "概览"]]],
   ["网络", [["proxy", "代理"], ["users", "用户"], ["relay", "中转"], ["sites", "网站"], ["firewall", "安全"]]],
   ["系统", [["files", "文件"], ["terminal", "终端"], ["logs", "日志"], ["junk", "清理"],
-            ["store", "商店"], ["backup", "备份"], ["settings", "设置"]]],
+            ["store", "软件"], ["backup", "备份"], ["settings", "设置"]]],
 ];
 
 const VIEW_META = {
@@ -827,7 +836,7 @@ const VIEW_META = {
   firewall: ["安全", "防火墙、封禁与外网扫描爆破记录"],
   logs: ["日志", "面板运行日志与系统日志"],
   junk: ["清理", "包缓存、日志归档、临时文件、悬空镜像与内存缓存"],
-  store: ["商店", "一键安装常用服务"],
+  store: ["软件", "软件商店与系统已安装包：装什么、卸什么都在这里"],
   backup: ["备份", "数据库、配置与站点打包"],
   settings: ["设置", "访问方式、账号与路径配置"],
 };
@@ -4118,7 +4127,35 @@ function appLogo(slug, size) {
   return svg;
 }
 
+// 软件管理分成「商店」和「已安装软件」两页：
+//
+// 商店只认内嵌清单（12 个），而用户 SSH 装的 TigerVNC、XFCE 这些根本不在
+// 清单里——偏偏它们才是吃内存的大头。两个视角共用同一个入口，装与卸不用去
+// 两个地方找。上次选的页签记在 localStorage 里，刷新不会跳回商店。
 function renderStoreView(root) {
+  const KEY = "pv-soft-tab";
+  let tab = localStorage.getItem(KEY) === "packages" ? "packages" : "store";
+  const tabs = [
+    ["store", "商店"],
+    ["packages", "已安装软件"],
+  ];
+  const btns = tabs.map(([k, label]) => el("button", { text: label, "data-k": k }));
+  const seg = el("div", { class: "seg" }, btns);
+  const host = el("div");
+
+  const paint = () => {
+    btns.forEach((b) => b.classList.toggle("on", b.dataset.k === tab));
+    localStorage.setItem(KEY, tab);
+    if (tab === "packages") renderPackagesPane(host);
+    else renderStorePane(host);
+  };
+  btns.forEach((b) => b.addEventListener("click", () => { tab = b.dataset.k; paint(); }));
+
+  root.replaceChildren(el("div", { class: "seg-wrap" }, [seg]), host);
+  paint();
+}
+
+function renderStorePane(root) {
   const search = el("input", { placeholder: "搜索软件…", style: "max-width:240px" });
   const cat = select([["", "全部类别"]], "");
   const viewSel = select([["list", "列表"], ["card", "卡片"]], localStorage.getItem("pv-store-view") || "list");
@@ -4214,6 +4251,194 @@ function renderStoreView(root) {
     msg, listBox, grid,
   ]));
   load();
+}
+
+// ---------- 已安装软件（dpkg 视角） ----------
+
+// 商店只覆盖 12 个内嵌清单，用户 SSH 装的桌面环境、VNC、编译的二进制都在
+// 清单外。这一页直接列 dpkg 的真实包库，按体积降序——想知道「谁在吃磁盘」
+// 时不用排序，第一屏就是答案。
+function renderPackagesPane(root) {
+  const search = el("input", { placeholder: "搜索包名或说明…", style: "max-width:260px" });
+  const sortSel = select([["size", "按体积"], ["name", "按名称"], ["manual", "仅手动安装"]], "size");
+  sortSel.style.maxWidth = "150px";
+  const msg = el("div", { class: "msg" });
+  const wrap = el("div", { class: "table-wrap freeze" });
+  const foot = el("div", { class: "hint" });
+  let all = [];
+  let supported = true;
+
+  const view = () => {
+    const q = search.value.trim().toLowerCase();
+    let items = all.filter((p) => !q || (p.name + " " + p.summary).toLowerCase().includes(q));
+    if (sortSel.value === "manual") items = items.filter((p) => p.manual);
+    if (sortSel.value === "name") {
+      items = items.slice().sort((a, b) => a.name.localeCompare(b.name));
+    }
+    return items;
+  };
+
+  const paint = () => {
+    const items = view();
+    if (!items.length) {
+      wrap.replaceChildren(el("div", { class: "empty", text: all.length ? "没有匹配的软件包" : "没有读到已安装的软件包" }));
+      foot.textContent = "";
+      return;
+    }
+    const rows = items.map((p) => {
+      const acts = p.protected
+        ? badge("受保护", "muted")
+        : el("button", { class: "link danger", text: "卸载", onclick: () => purgeDialog(p.name, load) });
+      const actCell = p.protected
+        ? el("td", { title: p.protected }, [acts])
+        : el("td", {}, [acts]);
+      return el("tr", {}, [
+        el("td", {}, [
+          el("div", { class: "pkg-name", text: p.name, title: p.name }),
+          p.manual ? el("div", { class: "hint", text: "手动安装" }) : null,
+        ]),
+        el("td", { class: "mono", text: p.version, title: p.version }),
+        el("td", { class: "mono", text: fmtBytes(p.size_kb * 1024) }),
+        el("td", { class: "sub", title: p.summary || "" }, [
+          el("div", { class: "clamp2", text: p.summary || "—" }),
+        ]),
+        actCell,
+      ]);
+    });
+
+    wrap.replaceChildren(el("table", { class: "data pkg-table" }, [
+      el("thead", {}, [el("tr", {}, ["软件包", "版本", "占用", "说明", "操作"]
+        .map((h) => el("th", { text: h })))]),
+      el("tbody", {}, rows),
+    ]));
+
+    let sum = 0;
+    for (const p of items) sum += p.size_kb;
+    foot.textContent = "共 " + items.length + " 个包 · 合计约 " + fmtBytes(sum * 1024)
+      + (items.length !== all.length ? "（已筛出 " + items.length + " / " + all.length + "）" : "");
+  };
+
+  const load = async () => {
+    try {
+      const d = await api("GET", "/api/v1/packages");
+      all = d.items || [];
+      supported = d.supported !== false;
+      msg.className = supported ? "msg" : "msg err";
+      msg.textContent = supported ? "" : (d.reason || "当前系统不支持包管理");
+      paint();
+    } catch (e) {
+      msg.className = "msg err";
+      msg.textContent = e.message;
+    }
+  };
+
+  search.addEventListener("input", paint);
+  sortSel.addEventListener("change", paint);
+
+  root.replaceChildren(card("已安装软件", [
+    el("div", { class: "hint", text: "这里读的是 dpkg 的真实包库，商店清单之外的软件（比如手动装的 VNC / 桌面环境）也能卸。卸载前会先模拟一次，把连带删除的包摊开给你看。" }),
+    el("div", { class: "row wrap toolbar" }, [search, sortSel,
+      el("div", { class: "spacer" }),
+      el("button", { class: "ghost", text: "刷新", onclick: load })]),
+    msg, wrap, foot,
+  ]));
+  load();
+}
+
+// purgeDialog 是卸载任何系统包的唯一入口（商店页的包、概览里的进程都走这里）。
+//
+// 三道闸：先看模拟清单（apt 会连带删什么），再要求手打包名，最后才发请求。
+// 少了任何一道，一次误点就可能把 xorg 连同 xfce 删掉——而这些包重装要
+// 联网、要几分钟，用户还没有 SSH 之外的退路。
+async function purgeDialog(name, onDone) {
+  let prev;
+  try {
+    prev = await api("GET", "/api/v1/packages/" + encodeURIComponent(name) + "/preview");
+  } catch (e) {
+    modal("无法卸载 " + name, [el("div", { class: "msg err", text: e.message })]);
+    return;
+  }
+
+  const removes = prev.removes || [];
+  const others = removes.filter((n) => n !== name);
+  const auto = el("input", { type: "checkbox", checked: true });
+  const confirmInput = el("input", { placeholder: name, autocomplete: "off" });
+  const msg = el("div", { class: "msg" });
+  const go = el("button", { class: "danger", text: "确认卸载", disabled: true });
+
+  const nodes = [];
+
+  if (prev.blocked) {
+    nodes.push(el("div", { class: "warn-box", text: prev.blocked }));
+  } else {
+    nodes.push(el("div", { class: "hint", text: others.length
+      ? "除了 " + name + "，下面这些包也会被一起删除（依赖它们或与它们同源，apt 已算好）："
+      : "只会删除这一个包，没有连带影响。" }));
+    if (others.length) {
+      nodes.push(el("div", { class: "purge-list" }, others.map((n) => el("span", { class: "purge-chip", text: n }))));
+    }
+    if (prev.freed_kb > 0) {
+      nodes.push(el("div", { class: "hint", text: "预计释放 " + fmtBytes(prev.freed_kb * 1024) + "（apt 模拟值）" }));
+    }
+    nodes.push(el("label", { class: "row", style: "margin-top:12px" }, [
+      auto, el("span", { text: "同时清理不再被需要的依赖（autoremove）" }),
+    ]));
+    nodes.push(field("输入包名 " + name + " 确认", confirmInput,
+      "删除后重装需要联网重新下载，且不会恢复原来的配置。"));
+    nodes.push(el("div", { class: "actions" }, [go]));
+    nodes.push(msg);
+  }
+
+  const m = modal("卸载 " + name, nodes);
+
+  confirmInput.addEventListener("input", () => {
+    go.disabled = confirmInput.value.trim() !== name;
+  });
+  confirmInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !go.disabled) go.click();
+  });
+
+  go.addEventListener("click", async () => {
+    go.disabled = true;
+    msg.className = "msg";
+    msg.textContent = "正在提交卸载任务…";
+    try {
+      const job = await api("POST", "/api/v1/packages/" + encodeURIComponent(name) + "/uninstall",
+        { autoremove: auto.checked });
+      m.close();
+      // 卸载会改变机器状态，刷新由调用方决定：商店页重读包列表，
+      // 概览则什么都不做——把人从概览踢到商店页才是最莫名其妙的。
+      watchJob(job, (j) => { if (j.status === "ok" && onDone) onDone(); });
+    } catch (e) {
+      msg.className = "msg err";
+      msg.textContent = e.message;
+      go.disabled = false;
+    }
+  });
+}
+
+// 概览的进程行只给了 PID。反查包名放在服务端：/proc/<pid>/exe 才是真身，
+// 按进程名猜会错——Xorg / Xtigervnc / Xvnc 三个名字对应两个不同的包。
+async function purgeByPid(pid, procName) {
+  hideTopTip();
+  let d;
+  try {
+    d = await api("GET", "/api/v1/packages/owner?pid=" + pid);
+  } catch (e) {
+    modal("无法卸载 " + procName, [
+      el("div", { class: "msg err", text: e.message }),
+      el("div", { class: "hint", text: "这类程序需要到「终端」里手动处理；面板只管系统包（dpkg）装的软件。" }),
+    ]);
+    return;
+  }
+  if (d.protected) {
+    modal("受保护的软件包 · " + d.package, [
+      el("div", { class: "warn-box", text: d.protected }),
+      el("div", { class: "hint", text: "卸载它大概率会让服务器无法登录或启动，面板拒绝执行。" }),
+    ]);
+    return;
+  }
+  purgeDialog(d.package);
 }
 
 // 卡片视图的分组：标题 + 数量，下面接一组卡片。
