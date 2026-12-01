@@ -135,17 +135,31 @@ POST   /api/v1/packages/{name}/uninstall 卸载（异步任务，autoremove 默�
 | `system` | 系统自带，或系统必需（Essential / required / important / 黑名单 / 当前内核） | 不能 |
 | `dep` | 作为依赖被自动装进来的 | 不能（随主包 autoremove） |
 
-判定靠安装时间而不是 apt 的「手动标记」：debootstrap 装机时用 dpkg 直接解包基础
-系统，那些包在 `/var/lib/apt/extended_states` 里没有记录，一律会被算成「手动」。
-服务端改从 `/var/log/dpkg.log` 的 `install` 记录推「装机时段」，晚于它的才算 `app`。
-响应里的 `baseline` 给出结论：`at`（unix 秒，0 表示判不出来）、`basis`
-（`dpkg-log` / `unknown`）、`note`（一句给人看的说明）。
+判定只认一个事实：**apt 的历史记录里，有没有一笔事务把这个包「点名」装上**。
 
-装机时刻算出来一次就写进 `settings` 的 `pkg_baseline_at`。`dpkg.log` 会被 logrotate
-清掉（Debian 默认约三个月），不固化的话机器用久了判定就会退化成「全部不可卸」。
+两个走过弯路、别再用回来的判据：
 
-`basis=unknown`（日志缺失、只剩十几条、或与系统创建时间对不上）时所有包按
-`system` 处理：`/preview` 与 `/uninstall` 都直接拒绝并返回原因，不会执行任何
-apt 命令。这是有意为之——宁可少一个可卸的包，也不冒险删掉系统包。
+- `/var/lib/apt/extended_states` 的 auto 标记。它表示「不会被 autoremove 删掉」，
+  不是「用户装的」。装机时 debootstrap 用 dpkg 直接解包基础系统、不走 apt，那些包
+  压根没有记录，于是 bash / coreutils / perl-base 全被判成「手动安装」。
+- `/var/log/dpkg.log` 的首次安装时间。它回答的是「这个包什么时候出现在磁盘上」，
+  不是「谁要的」：一次 `apt upgrade` 顺手带进来的新包（libssl3、libsystemd-shared
+  这类库）写的也是一模一样的 `install` 记录；而且装机分几个阶段，按「首个安装簇」
+  切时段常把装机后半段的东西误认成用户装的。
+
+现在读 `/var/log/apt/history.log` 及其轮转文件（Debian 默认保留 12 个月），逐笔事务看
+`Commandline` 与 `Install:` 列表：**列表里不带 `automatic` 标记**的才是这次被点名的包；
+`unattended-upgrade` 这类自动维护事务整笔跳过。再加一条：`Section` 为
+`libs` / `oldlibs` / `libdevel` 的包永不算 `app`——库一定是被谁依赖着才存在的，
+不该给卸载入口。
+
+响应里的 `origin` 给出依据：`known`（有没有读到 apt 记录）、`basis`
+（`apt-history` / `unknown`）、`since`（记录覆盖到的最早时间，早于它的安装无法归因）、
+`explicit`（被点名安装过的包数量）、`note`（一句给人看的说明）。
+
+默认方向是**没有确凿证据就是系统包**：误判成系统包只是少一个卸载入口，误判成
+「你装的」，代价是一台起不来的机器。`known=false`（容器、极简系统、日志被清空）时
+所有包按 `system` 处理，`/preview` 与 `/uninstall` 都会直接拒绝并返回原因，
+不会执行任何 apt 命令。
 
 `/preview` 与 `/uninstall` 都不依赖前端是否灰化过：直接调接口卸系统包同样会被拒。

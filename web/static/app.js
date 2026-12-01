@@ -4286,7 +4286,7 @@ function renderPackagesPane(root) {
   const foot = el("div", { class: "hint", style: "margin-top:10px" });
   let all = [];
   let supported = true;
-  let baseline = null;
+  let origin = null;
   let counts = { app: 0, system: 0, dep: 0 };
 
   const view = () => {
@@ -4300,14 +4300,14 @@ function renderPackagesPane(root) {
   // 「我装的」为空是个正常状态（机器就是干净的），不能只说「没有数据」——
   // 得说清为什么空、以及想看别的去哪看。
   const emptyBox = () => {
-    const unknown = !baseline || baseline.basis === "unknown";
+    const unknown = !origin || !origin.known;
     const onlyApp = kindSel.value === "app" && !search.value.trim();
-    // 判不出基线时不能套用「你没有后装的软件」这句话：那是在陈述一个我们
-    // 并不知道的事实。此时该说的是「判不出来，所以不给卸」。
+    // 判不出来时不能套用「你没有后装的软件」：那是在陈述一个我们并不知道的
+    // 事实。该说的是「判不出来，所以不给卸」。
     const text = onlyApp
       ? (unknown
-        ? "无法判定哪些是你后装的：安装日志不可用。为避免误删系统包，这里不提供卸载入口。"
-        : "没有检测到你后装的软件：这台机器上的包都是装机时自带的，或作为依赖被自动带进来的。")
+        ? "无法判定哪些是你装的：这台机器没有可用的 apt 安装记录。为避免误删系统包，这里不提供卸载入口。"
+        : "没有检测到你主动安装的软件：apt 记录里没有「点名安装、且不是库文件」的包。")
       : "没有匹配的软件包";
     return el("div", { class: "empty" }, [
       el("div", { text }),
@@ -4329,11 +4329,14 @@ function renderPackagesPane(root) {
     const rows = items.map((p) => {
       const isApp = p.kind === "app";
       // 只有 app 给卸载入口；system 和 dep 都只挂一个灰标签，理由放在 title 里。
+      // 标签按原因细分：库文件和「没被点名」都是 system，但读者关心的是哪一种。
+      const offLabel = p.kind === "dep" ? "自动依赖"
+        : p.essential ? "系统必需"
+        : (p.protected || "").startsWith("库文件") ? "系统库"
+        : "系统自带";
       const actCell = isApp
         ? el("td", {}, [el("button", { class: "link danger", text: "卸载", onclick: () => purgeDialog(p.name, load) })])
-        : el("td", { title: p.protected || "" }, [
-          badge(p.kind === "dep" ? "自动依赖" : (p.essential ? "系统必需" : "系统自带"), "muted"),
-        ]);
+        : el("td", { title: p.protected || "" }, [badge(offLabel, "muted")]);
       return el("tr", { class: isApp ? "" : "pkg-row-off" }, [
         el("td", {}, [
           el("div", { class: "pkg-name", text: p.name, title: p.name }),
@@ -4374,19 +4377,19 @@ function renderPackagesPane(root) {
       const d = await api("GET", "/api/v1/packages");
       all = d.items || [];
       supported = d.supported !== false;
-      baseline = d.baseline || null;
+      origin = d.origin || null;
       counts = d.counts || { app: 0, system: 0, dep: 0 };
       msg.className = supported ? "msg" : "msg err";
       msg.textContent = supported ? "" : (d.reason || "当前系统不支持包管理");
-      // 判不出版装机时刻时，后端会把所有包都归到系统（保守）。这属于
+      // 读不到 apt 记录时，后端会把所有包都归到系统（保守）。这属于
       // 「功能降级」而不是错误，必须说清楚，否则用户会以为面板坏了。
-      const unknown = supported && (!baseline || baseline.basis === "unknown");
+      const unknown = supported && (!origin || !origin.known);
       banner.style.display = unknown ? "block" : "none";
       banner.textContent = unknown
-        ? "无法区分「系统自带」和「你后装的」：" + ((baseline && baseline.note) || "")
+        ? "无法判断哪个包是你装的：" + ((origin && origin.note) || "")
           + "。为避免误删系统包，这里一律不给卸载；要装/卸请走 SSH 或软件商店。"
         : "";
-      note.textContent = !unknown && baseline ? baseline.note : "";
+      note.textContent = !unknown && origin ? origin.note : "";
       paint();
     } catch (e) {
       msg.className = "msg err";
@@ -4399,7 +4402,7 @@ function renderPackagesPane(root) {
   sortSel.addEventListener("change", paint);
 
   root.replaceChildren(card("已安装软件", [
-    el("div", { class: "hint", text: "默认只列你自己装的。系统自带与自动依赖的包一律灰化禁卸——那些是这台机器还能开机的底线。卸载前会先模拟一次，把会连带删掉的包摊开给你看。" }),
+    el("div", { class: "hint", text: "默认只列有证据是你主动装的：apt 安装记录里被点名安装、且不是库文件的包。系统自带、库文件、自动依赖一律灰化禁卸——那些是这台机器还能开机的底线。卸载前会先模拟一次，把会连带删掉的包摊开给你看。" }),
     banner,
     note,
     el("div", { class: "row wrap toolbar" }, [search, kindSel, sortSel,

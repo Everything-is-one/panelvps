@@ -46,15 +46,18 @@ type Package struct {
 	// Essential 是 dpkg 的硬字段（Essential: yes）。这类包卸载时 apt 自己
 	// 都会要求额外确认，面板直接不给入口。
 	Essential bool `json:"essential,omitempty"`
-	// InstalledAt 是该包首次被安装的时间（unix 秒，0 表示日志里查不到）。
-	// 它决定了这个包算「系统自带」还是「自己装的」。
+	// InstalledAt 是该包首次出现在磁盘上的时间（unix 秒，0 表示日志里查不到）。
+	// 只用于界面上显示「装于 X」，**不参与**判定——时间说明不了是谁要的。
 	InstalledAt int64 `json:"installed_at,omitempty"`
-	// Kind 是「谁装的」：app（自己装的）/ system（系统自带）/ dep（自动依赖）。
-	// 前端默认只列 app，其余两类灰化或隐藏。
+	// Section 是 dpkg 的软件分类（libs / admin / editors…）。库文件永远不会
+	// 被算作「你装的」，见 isLibrarySection。
+	Section string `json:"section,omitempty"`
+	// Kind 是「谁装的」：app（有证据是你装的）/ system（系统自带或无法归因）
+	// / dep（自动依赖）。前端默认只列 app，其余两类灰化或隐藏。
 	Kind Kind `json:"kind"`
 	// Manual 表示 apt 没有把它标成自动安装。注意它并不等于「用户装的」：
-	// 装机时 debootstrap 用 dpkg 直接解包、不走 apt，那些基础包同样没有
-	// auto 标记。判断「自己装的」要看 InstalledAt 与基线的先后。
+	// 装机时 debootstrap 直接用 dpkg 解包、不走 apt，那些基础包同样没有
+	// auto 标记。判定只看 Kind。
 	Manual bool `json:"manual"`
 	// Protected 非空时禁止卸载，内容是原因。
 	Protected string `json:"protected,omitempty"`
@@ -115,10 +118,10 @@ func List(q string) ([]Package, error) {
 	if runtime.GOOS != "linux" {
 		return nil, ErrUnsupported
 	}
-	// Essential 放在最后：Summary 里万一带了制表符，也不会把后面的字段挤歪，
-	// 而旧格式（没有这一列）照样能解析。
+	// Essential 与 Section 放在最后：Summary 里万一带了制表符，也不会把
+	// 前面的字段挤歪，而旧格式（没有这两列）照样能解析。
 	out, err := exec.Command("dpkg-query", "-W", "-f",
-		"${Package}\t${Version}\t${Installed-Size}\t${Priority}\t${Status}\t${binary:Summary}\t${Essential}\n").Output()
+		"${Package}\t${Version}\t${Installed-Size}\t${Priority}\t${Status}\t${binary:Summary}\t${Essential}\t${Section}\n").Output()
 	if err != nil {
 		return nil, fmt.Errorf("读取 dpkg 包列表失败: %w", err)
 	}
@@ -126,7 +129,7 @@ func List(q string) ([]Package, error) {
 	auto := readAutoInstalled()
 	times := installTimes()
 	kernel := runningKernel()
-	base := CurrentBaseline()
+	hist := currentHistory()
 
 	needle := strings.ToLower(strings.TrimSpace(q))
 	var res []Package
@@ -135,7 +138,7 @@ func List(q string) ([]Package, error) {
 			continue
 		}
 		p.InstalledAt = times[p.Name]
-		res = append(res, applyClass(p, auto[p.Name], kernel, base))
+		res = append(res, applyClass(p, auto[p.Name], kernel, hist))
 	}
 	// 体积降序：想看「谁在吃磁盘」时不用再排一次。
 	sort.Slice(res, func(i, j int) bool {
@@ -176,9 +179,18 @@ func parseDpkgList(out string) []Package {
 			Priority:  strings.TrimSpace(f[3]),
 			Summary:   summary,
 			Essential: len(f) > 6 && strings.TrimSpace(f[6]) == "yes",
+			Section:   sectionOf(f),
 		})
 	}
 	return res
+}
+
+// sectionOf 取 dpkg-query 输出里的 Section 列，兼容没有这一列的旧格式。
+func sectionOf(f []string) string {
+	if len(f) > 7 {
+		return strings.TrimSpace(f[7])
+	}
+	return ""
 }
 
 // readAutoInstalled 读 apt 的「自动安装」记录。

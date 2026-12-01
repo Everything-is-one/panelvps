@@ -20,39 +20,13 @@ import (
 
 func pkgSupported() bool { return runtime.GOOS == "linux" }
 
-// pkgBaselineKey 是装机基线在 settings 表里的键。
-const pkgBaselineKey = "pkg_baseline_at"
-
-// ensurePkgBaseline 保证 pkgmgr 拿到一个装机基线。
-//
-// 基线是「这台机器哪一刻装好的」这一事实，算出来一次就固化进 settings：
-// dpkg.log 会被 logrotate 清掉（Debian 默认只留约三个月），不固化的话，
-// 机器用几个月之后判定就退化成「全部按系统包处理」，用户会以为面板坏了。
-func (s *Server) ensurePkgBaseline(ctx context.Context) pkgmgr.Baseline {
-	if v, err := s.st.GetSetting(ctx, pkgBaselineKey); err == nil && v != "" {
-		if at, err := strconv.ParseInt(v, 10, 64); err == nil && at > 0 {
-			b := pkgmgr.BaselineAt(at)
-			pkgmgr.SetBaseline(b)
-			return b
-		}
-	}
-	b := pkgmgr.CurrentBaseline()
-	if b.At > 0 {
-		if err := s.st.SetSetting(ctx, pkgBaselineKey, strconv.FormatInt(b.At, 10)); err != nil {
-			// 写不进去不算失败：本次请求照样能拿到判定结果，只是下次要重算。
-			_ = err
-		}
-	}
-	return b
-}
-
 func (s *Server) handlePackageList(w http.ResponseWriter, r *http.Request) {
 	if !pkgSupported() {
 		ok(w, map[string]any{"items": []any{}, "supported": false,
 			"reason": pkgmgr.ErrUnsupported.Error()})
 		return
 	}
-	base := s.ensurePkgBaseline(r.Context())
+	origin := pkgmgr.CurrentOrigin()
 	items, err := pkgmgr.List(r.URL.Query().Get("q"))
 	if err != nil {
 		fail(w, http.StatusInternalServerError, codeInternalError, err.Error())
@@ -71,7 +45,7 @@ func (s *Server) handlePackageList(w http.ResponseWriter, r *http.Request) {
 	ok(w, map[string]any{
 		"items":     items,
 		"supported": true,
-		"baseline":  base,
+		"origin":    origin,
 		"counts":    counts,
 		"total_kb":  totalKB,
 		"app_kb":    appKB,
@@ -84,8 +58,6 @@ func (s *Server) handlePackagePreview(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotImplemented, codeBadRequest, pkgmgr.ErrUnsupported.Error())
 		return
 	}
-	// 判定「能不能卸」要用基线，先确保它已经定下来（概览点进程时可能还没进过列表页）。
-	s.ensurePkgBaseline(r.Context())
 	prev, err := pkgmgr.Preview(r.PathValue("name"))
 	if err != nil {
 		fail(w, http.StatusBadRequest, codeBadRequest, err.Error())
@@ -113,7 +85,6 @@ func (s *Server) handlePackagePurge(w http.ResponseWriter, r *http.Request) {
 	var req purgeReq
 	_ = decodeJSON(w, r, &req) // 允许空请求体
 	autoRemove := req.Autoremove == nil || *req.Autoremove
-	s.ensurePkgBaseline(r.Context())
 
 	// 先模拟一次：模拟阶段就能拦下的（必需包、连带删 systemd），
 	// 不要让用户看着进度条跑到一半才失败。
