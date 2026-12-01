@@ -52,6 +52,12 @@ type clientView struct {
 	Cycle string `json:"cycle"`
 	// CycleResetAt 是本周期结束、也就是下次自动清零的时刻。仅 monthly 有值。
 	CycleResetAt *time.Time `json:"cycle_reset_at,omitempty"`
+	// 上一次清零的凭据：什么时候、清掉多少、谁清的（monthly / manual）。
+	// 「已用流量突然变 0」这件事必须能在界面上自己解释清楚，
+	// 而不是让人去翻 journald 猜。
+	LastResetAt    int64  `json:"last_reset_at,omitempty"`
+	LastResetBytes int64  `json:"last_reset_bytes,omitempty"`
+	LastResetKind  string `json:"last_reset_kind,omitempty"`
 }
 
 type inboundView struct {
@@ -111,6 +117,8 @@ func (s *Server) handleProxiesOverview(w http.ResponseWriter, r *http.Request) {
 				Flow: c.Flow, Level: c.Level, Enabled: c.Enabled,
 				Up: c.Up, Down: c.Down, TotalBytes: c.TotalBytes,
 				Active: c.Active(now), Cycle: c.Cycle,
+				LastResetAt: c.LastResetAt, LastResetBytes: c.LastResetBytes,
+				LastResetKind: c.LastResetKind,
 			}
 			if c.ExpiresAt.Valid {
 				t := c.ExpiresAt.Time
@@ -657,6 +665,7 @@ func (s *Server) handleResetClientTraffic(w http.ResponseWriter, r *http.Request
 		fail(w, http.StatusNotFound, codeNotFound, "用户不存在")
 		return
 	}
+	cleared := c.Up + c.Down
 	if err := s.st.ResetClientTraffic(r.Context(), id); err != nil {
 		fail(w, http.StatusInternalServerError, codeInternalError, "重置失败")
 		return
@@ -666,7 +675,7 @@ func (s *Server) handleResetClientTraffic(w http.ResponseWriter, r *http.Request
 	if _, err := s.st.SyncQuotaState(r.Context(), time.Now()); err != nil {
 		s.logger.Warn("重置后同步配额状态失败", "err", err)
 	}
-	s.audit(r, "client_reset", c.Email, "")
+	s.audit(r, "client_reset", c.Email, fmt.Sprintf("手动清零，清掉 %s", humanBytes(cleared)))
 	// 配额恢复后要重新下发配置，否则 Xray 里仍然没有这个用户
 	ok(w, map[string]any{"apply": s.applyXray(r.Context())})
 }
@@ -1064,18 +1073,24 @@ func (s *Server) CollectTraffic(ctx context.Context) error {
 // stats 查询失败都不该影响「这个月该清零」这件事。
 func (s *Server) RolloverTraffic(ctx context.Context) error {
 	now := time.Now()
-	n, err := s.st.RolloverTraffic(ctx, now)
+	resets, err := s.st.RolloverTraffic(ctx, now)
 	if err != nil {
 		return err
 	}
-	if n == 0 {
+	if len(resets) == 0 {
 		return nil
 	}
-	s.logger.Info("按自然月重置流量", "count", n, "month", now.Format("2006-01"))
-	// 后台任务没有 http.Request，直接落审计：用户查日志时得能看到
-	// 「1 号那天的清零是谁干的」。
-	_ = s.st.Audit(ctx, "system", "client_cycle_reset", "clients",
-		fmt.Sprintf("自然月重置：%d 个用户", n), "")
+	s.logger.Info("按自然月重置流量", "count", len(resets), "month", now.Format("2006-01"))
+	// 后台任务没有 http.Request，直接落审计。**逐个用户写**，带上清掉的
+	// 字节数：从前只有一句「自然月重置：N 个用户」，用户来问「我的流量
+	// 怎么变 0 了」时，日志里既查不到是谁，也查不到清了多少，只剩猜。
+	for _, r := range resets {
+		// 同时写 journald：面板没有审计页，出事时人第一反应是
+		// journalctl -u panelvps | grep 重置，这行得能看见名字和数量。
+		s.logger.Info("自然月重置流量", "client", r.Email, "cleared", humanBytes(r.Bytes))
+		_ = s.st.Audit(ctx, "system", "client_cycle_reset", "clients",
+			fmt.Sprintf("自然月重置 %s：清掉 %s", r.Email, humanBytes(r.Bytes)), r.Email)
+	}
 	if res := s.applyXray(ctx); !res.OK {
 		s.logger.Warn("重置后下发配置失败", "msg", res.Message)
 	}

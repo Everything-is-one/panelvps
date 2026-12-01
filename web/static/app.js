@@ -1337,6 +1337,17 @@ function statusBadge(c) {
   return c.active ? badge("正常", "ok") : badge("受限", "warn");
 }
 
+// 上一次清零的说明。面板里能清流量的只有两处（自然月结算、手动重置），
+// 「已用流量突然变 0」必须能在这一行自己解释清楚，而不是让人去翻日志。
+function resetHint(c) {
+  if (!c.last_reset_at) return "";
+  const d = new Date(c.last_reset_at * 1000);
+  const pad = (n) => String(n).padStart(2, "0");
+  const when = pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+  const kind = c.last_reset_kind === "manual" ? "手动清零" : "自然月清零";
+  return when + " " + kind + (c.last_reset_bytes > 0 ? " " + fmtBytes(c.last_reset_bytes) : "");
+}
+
 function usedCell(c) {
   const used = fmtBytes(c.up + c.down);
   const td = el("td", { class: "mono", text: c.total_bytes > 0 ? used + " / " + fmtBytes(c.total_bytes) : used });
@@ -1349,6 +1360,11 @@ function usedCell(c) {
     }
   } else if (c.total_bytes > 0) {
     td.title = "一次性配额，用完为止，不会按月恢复";
+  }
+  const hint = resetHint(c);
+  if (hint) {
+    td.appendChild(el("div", { class: "hint pkg-sub", text: "上次 " + hint, title: "上次清零：" + hint }));
+    td.title = (td.title ? td.title + " · " : "") + "上次清零：" + hint;
   }
   return td;
 }
@@ -1368,6 +1384,8 @@ function inboundCard(ib, data) {
     if (c.cycle === "monthly") {
       quotaCell.appendChild(el("span", { class: "cycle-tag", text: "按月" }));
     }
+    const lastReset = resetHint(c);
+    if (lastReset) quotaCell.title = "上次清零：" + lastReset;
     const actions = el("div", { class: "row" }, [
       el("button", { class: "link", text: "链接", onclick: () => showLink(c) }),
       el("button", { class: "link", text: "编辑", onclick: () => clientForm(ib, c) }),
@@ -1784,6 +1802,9 @@ function clientForm(ib, existing) {
     ]), "到期后 Xray 拒绝握手，可随时改"),
     el("label", { class: "row", style: "margin-top:4px" }, [enabled, el("span", { text: "启用该用户" })]),
     el("div", { class: "actions" }, [submit, resetTraffic]),
+    isEdit && resetHint(existing)
+      ? el("div", { class: "hint", text: "上次清零：" + resetHint(existing) + "（现在 " + fmtBytes(existing.up + existing.down) + "）" })
+      : null,
     msg,
   ]);
 }

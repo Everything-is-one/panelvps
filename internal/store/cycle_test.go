@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -108,8 +109,8 @@ func TestRolloverTrafficResetsMonthlyClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("同期结算失败: %v", err)
 	}
-	if n != 0 {
-		t.Fatalf("同月不该重置，重置了 %d 个", n)
+	if len(n) != 0 {
+		t.Fatalf("同月不该重置，重置了 %d 个", len(n))
 	}
 
 	// 跨到 2 月：清零并解禁
@@ -117,8 +118,11 @@ func TestRolloverTrafficResetsMonthlyClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("跨月结算失败: %v", err)
 	}
-	if n != 1 {
-		t.Fatalf("应重置 1 个用户，实际 %d", n)
+	if len(n) != 1 {
+		t.Fatalf("应重置 1 个用户，实际 %d", len(n))
+	}
+	if n[0].Bytes != 120 {
+		t.Fatalf("应记下清掉的 120 字节，实际 %d", n[0].Bytes)
 	}
 
 	c, err := st.ClientByID(ctx, id)
@@ -204,8 +208,8 @@ func TestRolloverTrafficIgnoresOneShot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("结算失败: %v", err)
 	}
-	if n != 0 {
-		t.Fatalf("一次性用户不该被重置，重置了 %d 个", n)
+	if len(n) != 0 {
+		t.Fatalf("一次性用户不该被重置，重置了 %d 个", len(n))
 	}
 	c, _ := st.ClientByID(ctx, id)
 	if c.Up != 40 || c.Down != 30 {
@@ -293,5 +297,179 @@ func TestSyncQuotaStateExpiredHasNoAutoFlag(t *testing.T) {
 	}
 	if c.QuotaAutoDisabled {
 		t.Fatal("过期停用不该打超额标记")
+	}
+}
+
+// 时区变化不该清流量。
+//
+// 锚点是在 UTC 机器上写下的「12 月 1 日 00:00」，换成 +0800 之后它落在
+// 12 月 1 日 08:00——和「本月 1 号 00:00」对不上。旧判据（起点 != 锚点
+// 就算跨月）会因此把所有人的流量清零一次，尽管一个月一天都没过完。
+func TestRolloverTrafficSurvivesTimezoneShift(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Skip("缺少时区数据，跳过")
+	}
+	anchor := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	id := mustCreateClient(t, st, &Client{
+		Email: "tz@test", Secret: "uuid", Cycle: CycleMonthly,
+		CycleAnchor: anchor.Unix(), TotalBytes: 1000, Up: 300, Down: 200, Enabled: true,
+	})
+
+	resets, err := st.RolloverTraffic(ctx, time.Date(2026, 12, 15, 15, 0, 0, 0, shanghai))
+	if err != nil {
+		t.Fatalf("结算失败: %v", err)
+	}
+	if len(resets) != 0 {
+		t.Fatalf("同一自然月内不该清零，清了 %d 个", len(resets))
+	}
+	c, _ := st.ClientByID(ctx, id)
+	if c.Up != 300 || c.Down != 200 {
+		t.Fatalf("流量被动过：up=%d down=%d", c.Up, c.Down)
+	}
+	// 锚点应该被搬回本月 1 号 00:00（本地时区）
+	want := time.Date(2026, 12, 1, 0, 0, 0, 0, shanghai).Unix()
+	if c.CycleAnchor != want {
+		t.Fatalf("锚点未校正：得到 %d，期望 %d", c.CycleAnchor, want)
+	}
+}
+
+// 锚点不在 1 号 00:00（老数据、手工改库）时，只校正锚点，不清流量。
+func TestRolloverTrafficOffCanonicalAnchorKeepsTraffic(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	loc := time.Local
+	anchor := time.Date(2026, 12, 9, 13, 21, 0, 0, loc)
+
+	id := mustCreateClient(t, st, &Client{
+		Email: "odd@test", Secret: "uuid", Cycle: CycleMonthly,
+		CycleAnchor: anchor.Unix(), TotalBytes: 1000, Up: 42, Down: 8, Enabled: true,
+	})
+
+	resets, err := st.RolloverTraffic(ctx, time.Date(2026, 12, 20, 0, 0, 0, 0, loc))
+	if err != nil {
+		t.Fatalf("结算失败: %v", err)
+	}
+	if len(resets) != 0 {
+		t.Fatalf("锚点不整点不该清流量，清了 %d 个", len(resets))
+	}
+	c, _ := st.ClientByID(ctx, id)
+	if c.Up != 42 || c.Down != 8 {
+		t.Fatalf("流量被动过：up=%d down=%d", c.Up, c.Down)
+	}
+	if want := time.Date(2026, 12, 1, 0, 0, 0, 0, loc).Unix(); c.CycleAnchor != want {
+		t.Fatalf("锚点未校正：得到 %d，期望 %d", c.CycleAnchor, want)
+	}
+}
+
+// 时钟被纠正回过去（锚点在未来）时什么都不做，等时间追上锚点。
+func TestRolloverTrafficIgnoresFutureAnchor(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	loc := time.Local
+	anchor := time.Date(2026, 12, 1, 0, 0, 0, 0, loc)
+
+	id := mustCreateClient(t, st, &Client{
+		Email: "future@test", Secret: "uuid", Cycle: CycleMonthly,
+		CycleAnchor: anchor.Unix(), TotalBytes: 1000, Up: 77, Down: 11, Enabled: true,
+	})
+
+	resets, err := st.RolloverTraffic(ctx, time.Date(2026, 11, 5, 0, 0, 0, 0, loc))
+	if err != nil {
+		t.Fatalf("结算失败: %v", err)
+	}
+	if len(resets) != 0 {
+		t.Fatalf("锚点在未来时不该清零，清了 %d 个", len(resets))
+	}
+	c, _ := st.ClientByID(ctx, id)
+	if c.Up != 77 || c.Down != 11 || c.CycleAnchor != anchor.Unix() {
+		t.Fatalf("数据被改动：up=%d down=%d anchor=%d", c.Up, c.Down, c.CycleAnchor)
+	}
+}
+
+// 真正的跨月：清零并留下凭据（时间 / 字节数 / 来源）。
+func TestRolloverTrafficRecordsResetProof(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	loc := time.Local
+
+	id := mustCreateClient(t, st, &Client{
+		Email: "proof@test", Secret: "uuid", Cycle: CycleMonthly,
+		CycleAnchor: time.Date(2026, 11, 1, 0, 0, 0, 0, loc).Unix(),
+		TotalBytes:  1000, Up: 900, Down: 100, Enabled: true,
+	})
+
+	now := time.Date(2026, 12, 1, 0, 0, 30, 0, loc)
+	resets, err := st.RolloverTraffic(ctx, now)
+	if err != nil {
+		t.Fatalf("结算失败: %v", err)
+	}
+	if len(resets) != 1 || resets[0].Bytes != 1000 {
+		t.Fatalf("应清掉 1000 字节，实际 %+v", resets)
+	}
+	c, _ := st.ClientByID(ctx, id)
+	if c.LastResetAt != now.Unix() || c.LastResetBytes != 1000 || c.LastResetKind != "monthly" {
+		t.Fatalf("清零凭据不对：at=%d bytes=%d kind=%q",
+			c.LastResetAt, c.LastResetBytes, c.LastResetKind)
+	}
+}
+
+// 手动清零同样留凭据，且不改变计费周期的节奏。
+func TestResetClientTrafficRecordsManualProof(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	anchor := MonthStart(time.Now()).Unix()
+
+	id := mustCreateClient(t, st, &Client{
+		Email: "manual-proof@test", Secret: "uuid", Cycle: CycleMonthly,
+		CycleAnchor: anchor, TotalBytes: 1000, Up: 400, Down: 100, Enabled: true,
+	})
+	if err := st.ResetClientTraffic(ctx, id); err != nil {
+		t.Fatalf("重置失败: %v", err)
+	}
+	c, _ := st.ClientByID(ctx, id)
+	if c.LastResetBytes != 500 || c.LastResetKind != "manual" || c.LastResetAt == 0 {
+		t.Fatalf("清零凭据不对：at=%d bytes=%d kind=%q",
+			c.LastResetAt, c.LastResetBytes, c.LastResetKind)
+	}
+	if c.CycleAnchor != anchor {
+		t.Fatalf("周期锚点被改动：%d != %d", c.CycleAnchor, anchor)
+	}
+}
+
+// 老库升级：clients 表没有 last_reset_* 三列时，Open 必须补上，
+// 补上之后 scanClient 的列数才对得上。用户升级面板走的就是这条路。
+func TestMigrationAddsLastResetColumns(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "old.db")
+
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("打开失败: %v", err)
+	}
+	ctx := context.Background()
+	id := mustCreateClient(t, st, &Client{Email: "old@test", Secret: "uuid", Up: 5, Down: 6, Enabled: true})
+	// 模拟 0.4.19 之前的库：把三列去掉
+	for _, col := range []string{"last_reset_at", "last_reset_bytes", "last_reset_kind"} {
+		if _, err := st.DB().ExecContext(ctx, `ALTER TABLE clients DROP COLUMN `+col); err != nil {
+			t.Skipf("当前 SQLite 不支持 DROP COLUMN: %v", err)
+		}
+	}
+	st.Close()
+
+	st2, err := Open(path)
+	if err != nil {
+		t.Fatalf("老库重开失败: %v", err)
+	}
+	defer st2.Close()
+	c, err := st2.ClientByID(ctx, id)
+	if err != nil {
+		t.Fatalf("补列后读取用户失败: %v", err)
+	}
+	if c.Up != 5 || c.Down != 6 || c.LastResetAt != 0 {
+		t.Fatalf("数据不对：up=%d down=%d lastReset=%d", c.Up, c.Down, c.LastResetAt)
 	}
 }

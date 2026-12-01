@@ -43,6 +43,9 @@ CREATE TABLE IF NOT EXISTS clients (
     cycle       TEXT    NOT NULL DEFAULT 'none',
     cycle_anchor INTEGER NOT NULL DEFAULT 0,
     quota_auto_disabled INTEGER NOT NULL DEFAULT 0,
+    last_reset_at    INTEGER NOT NULL DEFAULT 0,
+    last_reset_bytes INTEGER NOT NULL DEFAULT 0,
+    last_reset_kind  TEXT    NOT NULL DEFAULT '',
     UNIQUE(inbound_id, email)
 );
 CREATE INDEX IF NOT EXISTS idx_clients_inbound ON clients(inbound_id);
@@ -109,6 +112,13 @@ type Client struct {
 	// 它和 enabled 分开存是必须的：管理员手动停用的用户，月度重置时
 	// 不该被顺手解禁，否则一次重置就把人工封禁放开了。
 	QuotaAutoDisabled bool
+	// 上一次清零流量的记录。面板里能清零流量的只有两处：
+	// 自然月结算（kind=monthly）和「重置已用流量」（kind=manual）。
+	// 存下来是为了回答「我的流量怎么变 0 了」——之前只有一句
+	// 「自然月重置：N 个用户」的审计，既不知道是谁，也不知道清了多少。
+	LastResetAt    int64
+	LastResetBytes int64  // 清零那一刻的 up+down
+	LastResetKind  string // monthly | manual
 }
 
 // QuotaExceeded 判断是否已超出配额。
@@ -243,7 +253,8 @@ func (s *Store) DeleteInbound(ctx context.Context, id int64) error {
 // 避免加字段时漏掉某一处——scanClient 的列数对不上会直接报错，
 // 但漏在 SELECT 里只会让新字段静默取到零值。
 const clientColumns = `id, inbound_id, email, secret, flow, level, enabled, up, down,
-	       total_bytes, expires_at, created_at, cycle, cycle_anchor, quota_auto_disabled`
+	       total_bytes, expires_at, created_at, cycle, cycle_anchor, quota_auto_disabled,
+	       last_reset_at, last_reset_bytes, last_reset_kind`
 
 // ListClientsByInbound 返回某入站下的全部客户端。
 func (s *Store) ListClientsByInbound(ctx context.Context, inboundID int64) ([]Client, error) {
@@ -313,7 +324,8 @@ func scanClient(r rowScanner) (*Client, error) {
 	var created int64
 	err := r.Scan(&c.ID, &c.InboundID, &c.Email, &c.Secret, &c.Flow, &c.Level, &enabled,
 		&c.Up, &c.Down, &c.TotalBytes, &expires, &created,
-		&c.Cycle, &c.CycleAnchor, &quotaAuto)
+		&c.Cycle, &c.CycleAnchor, &quotaAuto,
+		&c.LastResetAt, &c.LastResetBytes, &c.LastResetKind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -406,12 +418,17 @@ func (s *Store) AddClientTraffic(ctx context.Context, id, upDelta, downDelta int
 //
 // 同时把周期起点推到「当前所在周期的第一天」：手动清零之后，用户重新开始
 // 计数，但月度重置的节奏不该被打乱（清零不等于开一个新周期）。
+//
+// 清零前把当时的用量记进 last_reset_*：事后被问「流量怎么没了」时，
+// 这是唯一能说清「什么时候、清了多少、谁清的」的地方。
 func (s *Store) ResetClientTraffic(ctx context.Context, id int64) error {
+	now := time.Now()
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE clients SET up = 0, down = 0,
+		`UPDATE clients SET last_reset_at = ?, last_reset_bytes = up + down, last_reset_kind = 'manual',
+		        up = 0, down = 0,
 		        cycle_anchor = CASE WHEN cycle = ? AND cycle_anchor > 0 THEN ? ELSE cycle_anchor END
 		  WHERE id = ?`,
-		CycleMonthly, MonthStart(time.Now()).Unix(), id)
+		now.Unix(), CycleMonthly, MonthStart(now).Unix(), id)
 	return err
 }
 
@@ -466,16 +483,51 @@ func MonthStart(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location())
 }
 
-// CycleStart 返回 now 所在计费周期的起点。
+// cycleEval 判定一个按月用户在 now 这一刻要不要结算。
 //
-// anchor 是上一次重置记下的周期起点。这里用「月份差」直接算出目标月份，
-// 而不是循环 AddDate——跨几年也只是几次算术，不会有性能问题。
+// 返回值：
 //
-// 时区必须统一：anchor 存的是 unix 秒，读回来是 UTC，而 now 是本地时间。
-// 直接用各自的 Location 取月份会在月初那 8 小时里错位，所以先把 anchor
-// 换算到 now 的时区再取年月。
+//	next  该用户此刻应有的周期起点（now 所在月的 1 号 00:00）
+//	due   true 表示真的跨月了：清流量，锚点推进到 next
+//	move  未跨月，但锚点不是「本月 1 号 00:00」——只校正锚点，**不清流量**
 //
-// 返回值等于 anchor（按秒比对）表示尚未跨月，不需要重置。
+// 为什么要把 due 和 move 分开：0.4.13 直接拿「CycleStart 的结果 != 锚点」
+// 当跨月判据，于是任何让锚点和本月 1 号对不上的变化都会**白清一次流量**。
+// 这类变化至少有三个，且都和「用户用完了额度」毫无关系：
+//
+//  1. 时区变了（系统改了 timedatectl、容器时区不同）：锚点没变，但换成本地
+//     时区一算就落到 1 号 08:00，于是被判成「跨月」，所有人的流量归零；
+//  2. 有夏令时的时区（海外 VPS）：那天的 00:00 不存在，Go 会归一化到 01:00；
+//  3. 老数据 / 手工改库留下的非整点锚点。
+//
+// 现在的规则是：只有「now 所在月」严格晚于「锚点所在月」才清流量；
+// 同月但对不上整点的，只把锚点搬回本月 1 号 00:00，流量一个字节都不动。
+// 代价是锚点被校正后当月的计费周期起点会前移（不影响已记录的数量）。
+func cycleEval(anchor, now time.Time) (next time.Time, due, move bool) {
+	if anchor.IsZero() {
+		return time.Time{}, false, false
+	}
+	a := anchor.In(now.Location())
+	aStart := MonthStart(a)
+	nowStart := MonthStart(now)
+	switch {
+	case nowStart.After(aStart):
+		return nowStart, true, true
+	case nowStart.Before(aStart):
+		// 锚点在未来：时钟被纠正回过去，或者库里的数据本身有问题。
+		// 这时候清流量就是纯粹的破坏，什么都不做，等时间追上锚点。
+		return a, false, false
+	case a.Equal(aStart):
+		return a, false, false
+	default:
+		return nowStart, false, true
+	}
+}
+
+// CycleStart 返回 now 所在计费周期的起点，仅供展示与测试使用。
+//
+// 结算判定走 cycleEval：那件事不能只看「起点和锚点是否相等」，
+// 理由见上面的三段注释。
 func CycleStart(anchor, now time.Time) time.Time {
 	if anchor.IsZero() {
 		return time.Time{}
@@ -484,70 +536,102 @@ func CycleStart(anchor, now time.Time) time.Time {
 	start := MonthStart(a)
 	months := (now.Year()-start.Year())*12 + int(now.Month()) - int(start.Month())
 	if months <= 0 {
-		// anchor 不在 now 之前：要么是同一个月（正常），要么是数据异常 /
-		// 时钟倒退到了上一个周期。两种情况都归位到 now 所在月——同月时
-		// 结果和 anchor 相同不会触发重置，异常时顺手把 anchor 修正回来。
 		return MonthStart(now)
 	}
 	return start.AddDate(0, months, 0)
 }
 
-// RolloverTraffic 把跨过自然月边界的用户流量清零，返回被重置的数量。
+// TrafficReset 是一次流量清零的凭据，用来写日志与回填 last_reset_*。
+type TrafficReset struct {
+	ClientID int64
+	Email    string
+	Bytes    int64 // 清零那一刻的 up+down
+}
+
+// RolloverTraffic 把跨过自然月边界的用户流量清零。
 //
 // 只处理 cycle=monthly 的用户。清零时一并处理 quota_auto_disabled：
 // 因超额被停用的恢复启用（新周期又有额度了），但已过期的不恢复——
 // 否则会出现「界面显示正常、实际连不上」的矛盾状态。
-func (s *Store) RolloverTraffic(ctx context.Context, now time.Time) (int64, error) {
+//
+// 返回被清零的用户清单（含清掉的字节数），调用方据此写审计：
+// 「自然月重置：N 个用户」这种只有计数的记录，事后根本没法回答
+// 「到底是谁的流量没了、清之前是多少」。
+func (s *Store) RolloverTraffic(ctx context.Context, now time.Time) ([]TrafficReset, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, cycle_anchor FROM clients WHERE cycle = ? AND cycle_anchor > 0`, CycleMonthly)
+		`SELECT id, email, up, down, cycle_anchor FROM clients
+		  WHERE cycle = ? AND cycle_anchor > 0`, CycleMonthly)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	type due struct {
 		id     int64
+		email  string
+		bytes  int64
 		anchor int64
+		reset  bool
 	}
 	var list []due
 	for rows.Next() {
 		var d due
-		if err := rows.Scan(&d.id, &d.anchor); err != nil {
+		var up, down int64
+		if err := rows.Scan(&d.id, &d.email, &up, &down, &d.anchor); err != nil {
 			rows.Close()
-			return 0, err
+			return nil, err
 		}
-		start := CycleStart(time.Unix(d.anchor, 0), now)
-		if start.Unix() != d.anchor {
-			list = append(list, due{id: d.id, anchor: start.Unix()})
+		d.bytes = up + down
+		next, reset, move := cycleEval(time.Unix(d.anchor, 0), now)
+		if reset || move {
+			d.anchor = next.Unix()
+			d.reset = reset
+			list = append(list, d)
 		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return 0, err
+		return nil, err
 	}
 	if len(list) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var resets []TrafficReset
 	for _, d := range list {
+		if !d.reset {
+			// 只是把锚点搬回整点，流量与配额状态都不动。
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE clients SET cycle_anchor = ? WHERE id = ?`, d.anchor, d.id); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE clients SET up = 0, down = 0, cycle_anchor = ?,
+			        last_reset_at = ?, last_reset_bytes = up + down, last_reset_kind = 'monthly',
 			        enabled = CASE WHEN quota_auto_disabled = 1
 			                        AND (expires_at IS NULL OR expires_at = 0 OR expires_at > ?)
 			                       THEN 1 ELSE enabled END,
 			        quota_auto_disabled = 0
-			  WHERE id = ?`, d.anchor, now.Unix(), d.id); err != nil {
-			return 0, err
+			  WHERE id = ?`, d.anchor, now.Unix(), now.Unix(), d.id); err != nil {
+			return nil, err
 		}
+		var bytes int64
+		if err := tx.QueryRowContext(ctx,
+			`SELECT last_reset_bytes FROM clients WHERE id = ?`, d.id).Scan(&bytes); err != nil {
+			return nil, err
+		}
+		resets = append(resets, TrafficReset{ClientID: d.id, Email: d.email, Bytes: bytes})
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return nil, err
 	}
-	return int64(len(list)), nil
+	return resets, nil
 }
 
 // ---------- traffic cursors ----------

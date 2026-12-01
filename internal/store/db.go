@@ -184,12 +184,18 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"cycle", "cycle TEXT NOT NULL DEFAULT 'none'"},
 		{"cycle_anchor", "cycle_anchor INTEGER NOT NULL DEFAULT 0"},
 		{"quota_auto_disabled", "quota_auto_disabled INTEGER NOT NULL DEFAULT 0"},
+		// v7：上一次清零的凭据。面板只有两处会清流量（自然月结算、
+		// 「重置已用流量」），但从前只留一句「重置了 N 个用户」，
+		// 用户来问「流量怎么变 0 了」时查不出是谁、清了多少、什么时候。
+		{"last_reset_at", "last_reset_at INTEGER NOT NULL DEFAULT 0"},
+		{"last_reset_bytes", "last_reset_bytes INTEGER NOT NULL DEFAULT 0"},
+		{"last_reset_kind", "last_reset_kind TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := s.addColumnIfMissing(ctx, "clients", col.name, col.ddl); err != nil {
 			return fmt.Errorf("补 clients.%s 失败: %w", col.name, err)
 		}
 	}
-	for _, v := range []int{1, 2, 3, 4, 5, 6} {
+	for _, v := range []int{1, 2, 3, 4, 5, 6, 7} {
 		if _, err := s.db.ExecContext(ctx,
 			`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(?, ?)`,
 			v, time.Now().Unix()); err != nil {
