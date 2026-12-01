@@ -43,8 +43,18 @@ type Package struct {
 	Summary  string `json:"summary"`
 	SizeKB   int64  `json:"size_kb"`
 	Priority string `json:"priority"`
-	// Manual 表示「不是作为依赖被自动装进来的」。用户想清理时先看这一列：
-	// 一屏几十个 lib 里翻 VNC，靠的就是它。
+	// Essential 是 dpkg 的硬字段（Essential: yes）。这类包卸载时 apt 自己
+	// 都会要求额外确认，面板直接不给入口。
+	Essential bool `json:"essential,omitempty"`
+	// InstalledAt 是该包首次被安装的时间（unix 秒，0 表示日志里查不到）。
+	// 它决定了这个包算「系统自带」还是「自己装的」。
+	InstalledAt int64 `json:"installed_at,omitempty"`
+	// Kind 是「谁装的」：app（自己装的）/ system（系统自带）/ dep（自动依赖）。
+	// 前端默认只列 app，其余两类灰化或隐藏。
+	Kind Kind `json:"kind"`
+	// Manual 表示 apt 没有把它标成自动安装。注意它并不等于「用户装的」：
+	// 装机时 debootstrap 用 dpkg 直接解包、不走 apt，那些基础包同样没有
+	// auto 标记。判断「自己装的」要看 InstalledAt 与基线的先后。
 	Manual bool `json:"manual"`
 	// Protected 非空时禁止卸载，内容是原因。
 	Protected string `json:"protected,omitempty"`
@@ -105,14 +115,18 @@ func List(q string) ([]Package, error) {
 	if runtime.GOOS != "linux" {
 		return nil, ErrUnsupported
 	}
+	// Essential 放在最后：Summary 里万一带了制表符，也不会把后面的字段挤歪，
+	// 而旧格式（没有这一列）照样能解析。
 	out, err := exec.Command("dpkg-query", "-W", "-f",
-		"${Package}\t${Version}\t${Installed-Size}\t${Priority}\t${Status}\t${binary:Summary}\n").Output()
+		"${Package}\t${Version}\t${Installed-Size}\t${Priority}\t${Status}\t${binary:Summary}\t${Essential}\n").Output()
 	if err != nil {
 		return nil, fmt.Errorf("读取 dpkg 包列表失败: %w", err)
 	}
 	pkgs := parseDpkgList(string(out))
 	auto := readAutoInstalled()
+	times := installTimes()
 	kernel := runningKernel()
+	base := CurrentBaseline()
 
 	needle := strings.ToLower(strings.TrimSpace(q))
 	var res []Package
@@ -120,9 +134,8 @@ func List(q string) ([]Package, error) {
 		if needle != "" && !strings.Contains(strings.ToLower(p.Name+" "+p.Summary), needle) {
 			continue
 		}
-		p.Manual = !auto[p.Name]
-		p.Protected = protectedReason(p, kernel)
-		res = append(res, p)
+		p.InstalledAt = times[p.Name]
+		res = append(res, applyClass(p, auto[p.Name], kernel, base))
 	}
 	// 体积降序：想看「谁在吃磁盘」时不用再排一次。
 	sort.Slice(res, func(i, j int) bool {
@@ -157,11 +170,12 @@ func parseDpkgList(out string) []Package {
 			summary = strings.TrimSpace(f[5])
 		}
 		res = append(res, Package{
-			Name:     strings.TrimSpace(f[0]),
-			Version:  strings.TrimSpace(f[1]),
-			SizeKB:   size,
-			Priority: strings.TrimSpace(f[3]),
-			Summary:  summary,
+			Name:      strings.TrimSpace(f[0]),
+			Version:   strings.TrimSpace(f[1]),
+			SizeKB:    size,
+			Priority:  strings.TrimSpace(f[3]),
+			Summary:   summary,
+			Essential: len(f) > 6 && strings.TrimSpace(f[6]) == "yes",
 		})
 	}
 	return res
@@ -214,6 +228,12 @@ func protectedReason(p Package, kernel string) string {
 	if why, ok := hardProtected[p.Name]; ok {
 		return why + "，卸载后服务器可能无法登录或启动"
 	}
+	// Essential 是 dpkg 自己划的红线：这类包缺失时系统连正常启动都做不到。
+	// 它和 Priority 并不重合（bash 是 Essential 但 Priority 只是 required 之外
+	// 还有一堆 optional），所以两处都要判。
+	if p.Essential {
+		return "系统必需包（Essential: yes）"
+	}
 	switch p.Priority {
 	case "required":
 		return "系统必需包（Priority: required）"
@@ -240,6 +260,11 @@ func Preview(name string) (*PurgePreview, error) {
 	}
 	if err := validName(name); err != nil {
 		return nil, err
+	}
+	// 不是「自己装的」就别往下走了：系统包、自动依赖一律不给卸。
+	// 放在 apt 模拟之前，省掉几秒钟的 Reading package lists。
+	if p, ok := classifyByName(name); ok && p.Kind != KindApp {
+		return &PurgePreview{Package: name, Blocked: p.Protected + "。已阻止。"}, nil
 	}
 	out, err := exec.Command("apt-get", "-s", "purge", name).CombinedOutput()
 	text := string(out)
@@ -376,6 +401,10 @@ func Purge(ctx context.Context, name string, autoRemove bool, log func(string)) 
 	}
 	if err := validName(name); err != nil {
 		return err
+	}
+	// 与 Preview 同一道闸：接口可以被直接调用，不能指望前端一定灰化过。
+	if p, ok := classifyByName(name); ok && p.Kind != KindApp {
+		return fmt.Errorf("拒绝卸载 %s：%s", name, p.Protected)
 	}
 	if why, ok := hardProtected[name]; ok {
 		return fmt.Errorf("拒绝卸载 %s：%s", name, why)

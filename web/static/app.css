@@ -799,7 +799,10 @@ table.pkg-table .pkg-name {
 table.pkg-table td.mono {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-table.pkg-table td .hint { margin-top: 2px; font-size: 12px; }
+table.pkg-table td .hint { margin-top: 2px; font-size: 12px; word-break: break-word; }
+/* 系统自带 / 自动依赖的行：包名压暗。这类行没有卸载按钮，视觉上也要先退一步，
+ * 否则一眼扫过去和「我装的」没区别，人会以为按钮只是没渲染出来。 */
+table.pkg-table tr.pkg-row-off .pkg-name { color: var(--muted); font-weight: 400; }
 
 /* 卸载确认弹窗里的「连带删除」清单：包名等宽、可换行、限高滚动。
  * 卸桌面环境时这里是几十个包，不设上限会把弹窗撑到屏幕外。 */

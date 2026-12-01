@@ -113,3 +113,39 @@ GET    /api/v1/updates/state            版本检查结果
 `cached`（缓存减少量）与一句 `note`，并记 `memory_clean` 审计。
 非 Linux 或没有写 `drop_caches` 权限时，`supported` / `can_clean` 为 false，
 `reason` 说明原因，清理接口直接报错——不会静默什么都不做。
+
+## 软件与包管理
+
+```
+GET    /api/v1/store                     商店清单（含是否已安装）
+GET    /api/v1/store/{slug}/plan         安装 / 卸载步骤预览
+POST   /api/v1/store/{slug}/install      按清单安装（异步任务）
+POST   /api/v1/store/{slug}/uninstall    按清单卸载（异步任务）
+GET    /api/v1/packages                  已安装的系统包（q= 按包名/说明过滤）
+GET    /api/v1/packages/owner            按 PID 反查所属包（pid=）
+GET    /api/v1/packages/{name}/preview   卸载模拟（连带删除清单 + 是否被拦）
+POST   /api/v1/packages/{name}/uninstall 卸载（异步任务，autoremove 默认 true）
+```
+
+`/packages` 返回的每个包带一个 `kind`，界面默认只列 `app`：
+
+| kind | 含义 | 能否卸载 |
+|---|---|---|
+| `app` | 装机之后自己装的 | 能 |
+| `system` | 系统自带，或系统必需（Essential / required / important / 黑名单 / 当前内核） | 不能 |
+| `dep` | 作为依赖被自动装进来的 | 不能（随主包 autoremove） |
+
+判定靠安装时间而不是 apt 的「手动标记」：debootstrap 装机时用 dpkg 直接解包基础
+系统，那些包在 `/var/lib/apt/extended_states` 里没有记录，一律会被算成「手动」。
+服务端改从 `/var/log/dpkg.log` 的 `install` 记录推「装机时段」，晚于它的才算 `app`。
+响应里的 `baseline` 给出结论：`at`（unix 秒，0 表示判不出来）、`basis`
+（`dpkg-log` / `unknown`）、`note`（一句给人看的说明）。
+
+装机时刻算出来一次就写进 `settings` 的 `pkg_baseline_at`。`dpkg.log` 会被 logrotate
+清掉（Debian 默认约三个月），不固化的话机器用久了判定就会退化成「全部不可卸」。
+
+`basis=unknown`（日志缺失、只剩十几条、或与系统创建时间对不上）时所有包按
+`system` 处理：`/preview` 与 `/uninstall` 都直接拒绝并返回原因，不会执行任何
+apt 命令。这是有意为之——宁可少一个可卸的包，也不冒险删掉系统包。
+
+`/preview` 与 `/uninstall` 都不依赖前端是否灰化过：直接调接口卸系统包同样会被拒。

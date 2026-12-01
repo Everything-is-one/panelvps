@@ -4263,47 +4263,89 @@ function renderStorePane(root) {
 
 // ---------- 已安装软件（dpkg 视角） ----------
 
-// 商店只覆盖 12 个内嵌清单，用户 SSH 装的桌面环境、VNC、编译的二进制都在
-// 清单外。这一页直接列 dpkg 的真实包库，按体积降序——想知道「谁在吃磁盘」
-// 时不用排序，第一屏就是答案。
+// 这一页只该回答一个问题：「我装的哪些东西可以卸掉」。
+//
+// 全量列 dpkg 包库没有意义——Debian 装完就有七百多个包，第一屏全是
+// linux-image 和 libc6，想卸 VNC 还得先搜。所以按「谁装的」分三层：
+//   app    装机之后自己装的，默认唯一显示、唯一可卸的一类
+//   system 系统自带（装机时就在）或系统必需，一律灰化禁卸
+//   dep    作为依赖被自动带进来的，跟着主包走
+// 判据是安装时间（后端从 dpkg.log 推的装机基线），不是 apt 的手动标记——
+// 后者会把 debootstrap 装的基础包全算成「手动」，等于没筛。
 function renderPackagesPane(root) {
   const search = el("input", { placeholder: "搜索包名或说明…", style: "max-width:260px" });
-  const sortSel = select([["size", "按体积"], ["name", "按名称"], ["manual", "仅手动安装"]], "size");
-  sortSel.style.maxWidth = "150px";
+  const kindSel = select([["app", "我装的"], ["all", "全部"], ["system", "系统自带"], ["dep", "自动依赖"]], "app");
+  kindSel.style.maxWidth = "140px";
+  const sortSel = select([["size", "按体积"], ["name", "按名称"]], "size");
+  sortSel.style.maxWidth = "120px";
   const msg = el("div", { class: "msg" });
+  const banner = el("div", { class: "banner", style: "display:none" });
+  const note = el("div", { class: "hint" });
   const wrap = el("div", { class: "table-wrap freeze" });
-  const foot = el("div", { class: "hint" });
+  // 统计行贴表格太近，读起来像表格的最后一行；单独给一点间距。
+  const foot = el("div", { class: "hint", style: "margin-top:10px" });
   let all = [];
   let supported = true;
+  let baseline = null;
+  let counts = { app: 0, system: 0, dep: 0 };
 
   const view = () => {
     const q = search.value.trim().toLowerCase();
     let items = all.filter((p) => !q || (p.name + " " + p.summary).toLowerCase().includes(q));
-    if (sortSel.value === "manual") items = items.filter((p) => p.manual);
-    if (sortSel.value === "name") {
-      items = items.slice().sort((a, b) => a.name.localeCompare(b.name));
-    }
+    if (kindSel.value !== "all") items = items.filter((p) => p.kind === kindSel.value);
+    if (sortSel.value === "name") items = items.slice().sort((a, b) => a.name.localeCompare(b.name));
     return items;
+  };
+
+  // 「我装的」为空是个正常状态（机器就是干净的），不能只说「没有数据」——
+  // 得说清为什么空、以及想看别的去哪看。
+  const emptyBox = () => {
+    const unknown = !baseline || baseline.basis === "unknown";
+    const onlyApp = kindSel.value === "app" && !search.value.trim();
+    // 判不出基线时不能套用「你没有后装的软件」这句话：那是在陈述一个我们
+    // 并不知道的事实。此时该说的是「判不出来，所以不给卸」。
+    const text = onlyApp
+      ? (unknown
+        ? "无法判定哪些是你后装的：安装日志不可用。为避免误删系统包，这里不提供卸载入口。"
+        : "没有检测到你后装的软件：这台机器上的包都是装机时自带的，或作为依赖被自动带进来的。")
+      : "没有匹配的软件包";
+    return el("div", { class: "empty" }, [
+      el("div", { text }),
+      onlyApp ? el("button", {
+        class: "ghost", text: "查看全部软件包",
+        style: "margin-top:10px",
+        onclick: () => { kindSel.value = "all"; paint(); },
+      }) : null,
+    ]);
   };
 
   const paint = () => {
     const items = view();
     if (!items.length) {
-      wrap.replaceChildren(el("div", { class: "empty", text: all.length ? "没有匹配的软件包" : "没有读到已安装的软件包" }));
+      wrap.replaceChildren(emptyBox());
       foot.textContent = "";
       return;
     }
     const rows = items.map((p) => {
-      const acts = p.protected
-        ? badge("受保护", "muted")
-        : el("button", { class: "link danger", text: "卸载", onclick: () => purgeDialog(p.name, load) });
-      const actCell = p.protected
-        ? el("td", { title: p.protected }, [acts])
-        : el("td", {}, [acts]);
-      return el("tr", {}, [
+      const isApp = p.kind === "app";
+      // 只有 app 给卸载入口；system 和 dep 都只挂一个灰标签，理由放在 title 里。
+      const actCell = isApp
+        ? el("td", {}, [el("button", { class: "link danger", text: "卸载", onclick: () => purgeDialog(p.name, load) })])
+        : el("td", { title: p.protected || "" }, [
+          badge(p.kind === "dep" ? "自动依赖" : (p.essential ? "系统必需" : "系统自带"), "muted"),
+        ]);
+      return el("tr", { class: isApp ? "" : "pkg-row-off" }, [
         el("td", {}, [
           el("div", { class: "pkg-name", text: p.name, title: p.name }),
-          p.manual ? el("div", { class: "hint", text: "手动安装" }) : null,
+          // 自己装的写日期（哪天真要回溯「这东西什么时候来的」有用），
+          // 其余的写为什么不能卸。
+          el("div", {
+            class: "hint",
+            text: isApp
+              ? (p.installed_at ? "装于 " + fmtDate(new Date(p.installed_at * 1000)) : "手动安装")
+              : (p.protected || ""),
+            title: isApp ? "" : (p.protected || ""),
+          }),
         ]),
         el("td", { class: "mono", text: p.version, title: p.version }),
         el("td", { class: "mono", text: fmtBytes(p.size_kb * 1024) }),
@@ -4320,10 +4362,11 @@ function renderPackagesPane(root) {
       el("tbody", {}, rows),
     ]));
 
-    let sum = 0;
-    for (const p of items) sum += p.size_kb;
-    foot.textContent = "共 " + items.length + " 个包 · 合计约 " + fmtBytes(sum * 1024)
-      + (items.length !== all.length ? "（已筛出 " + items.length + " / " + all.length + "）" : "");
+    const sum = items.reduce((n, p) => n + p.size_kb, 0);
+    let txt = "我装的 " + counts.app + " 个 · 系统自带 " + counts.system
+      + " 个 · 自动依赖 " + counts.dep + " 个 · 合计 " + all.length + " 个";
+    if (items.length !== all.length) txt += "（当前显示 " + items.length + " 个）";
+    foot.textContent = txt + " · 本页合计约 " + fmtBytes(sum * 1024);
   };
 
   const load = async () => {
@@ -4331,8 +4374,19 @@ function renderPackagesPane(root) {
       const d = await api("GET", "/api/v1/packages");
       all = d.items || [];
       supported = d.supported !== false;
+      baseline = d.baseline || null;
+      counts = d.counts || { app: 0, system: 0, dep: 0 };
       msg.className = supported ? "msg" : "msg err";
       msg.textContent = supported ? "" : (d.reason || "当前系统不支持包管理");
+      // 判不出版装机时刻时，后端会把所有包都归到系统（保守）。这属于
+      // 「功能降级」而不是错误，必须说清楚，否则用户会以为面板坏了。
+      const unknown = supported && (!baseline || baseline.basis === "unknown");
+      banner.style.display = unknown ? "block" : "none";
+      banner.textContent = unknown
+        ? "无法区分「系统自带」和「你后装的」：" + ((baseline && baseline.note) || "")
+          + "。为避免误删系统包，这里一律不给卸载；要装/卸请走 SSH 或软件商店。"
+        : "";
+      note.textContent = !unknown && baseline ? baseline.note : "";
       paint();
     } catch (e) {
       msg.className = "msg err";
@@ -4341,11 +4395,14 @@ function renderPackagesPane(root) {
   };
 
   search.addEventListener("input", paint);
+  kindSel.addEventListener("change", paint);
   sortSel.addEventListener("change", paint);
 
   root.replaceChildren(card("已安装软件", [
-    el("div", { class: "hint", text: "这里读的是 dpkg 的真实包库，商店清单之外的软件（比如手动装的 VNC / 桌面环境）也能卸。卸载前会先模拟一次，把连带删除的包摊开给你看。" }),
-    el("div", { class: "row wrap toolbar" }, [search, sortSel,
+    el("div", { class: "hint", text: "默认只列你自己装的。系统自带与自动依赖的包一律灰化禁卸——那些是这台机器还能开机的底线。卸载前会先模拟一次，把会连带删掉的包摊开给你看。" }),
+    banner,
+    note,
+    el("div", { class: "row wrap toolbar" }, [search, kindSel, sortSel,
       el("div", { class: "spacer" }),
       el("button", { class: "ghost", text: "刷新", onclick: load })]),
     msg, wrap, foot,
@@ -4397,7 +4454,8 @@ async function purgeDialog(name, onDone) {
     nodes.push(msg);
   }
 
-  const m = modal("卸载 " + name, nodes);
+  // 被拦下时标题别再写「卸载」：正文说的正是不给卸，标题写卸载会自相矛盾。
+  const m = modal(prev.blocked ? "无法卸载 " + name : "卸载 " + name, nodes);
 
   confirmInput.addEventListener("input", () => {
     go.disabled = confirmInput.value.trim() !== name;
