@@ -1142,7 +1142,15 @@ function renderOverviewView(root) {
         ["数据库", data.db_path],
         ["审计条数", String(data.audit_count)],
         ["版本", data.version],
-        ["采集口径", s.container ? "cgroup 限额（已扣可回收页缓存）" : "宿主机 /proc（已扣可回收缓存）"],
+        // 别写成「已扣可回收缓存」：宿主机口径的已用是 `总量 - MemAvailable`，
+        // 而 MemAvailable 只把内核判定收得回的那部分缓存算进去，剩下的页缓存
+        // （浮层里的「页缓存（未计入可用）」）仍留在已用里，说「已扣」会让人以为
+        // 缓存全扣干净了。cgroup 口径才是真减了文件页，两种得分开写。
+        //
+        // 也别写成公式：这一格在 960 下只有 248px，而这里的单元格带
+        // `overflow-wrap: anywhere`（连 nbsp 都会断开），「总量 - MemAvailable」
+        // 必然被劈成两行。说清「缓存已算进可用」即可，公式在悬停浮层里有。
+        ["采集口径", s.container ? "cgroup 限额（已扣可回收文件页）" : "宿主机 /proc（可回收缓存计入可用）"],
         ["运行时长", Math.floor(up / 3600) + " 小时 " + Math.floor((up % 3600) / 60) + " 分"],
       ];
       infoBody.replaceChildren.apply(infoBody, rows.map(([k, v]) =>
