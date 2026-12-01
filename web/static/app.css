@@ -796,12 +796,21 @@ table.pkg-table td:nth-child(5) { text-align: right; padding-left: 0; }
 table.pkg-table .pkg-name {
   font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* 有进程正从这个包的可执行文件跑着。这是列表里唯一不靠推断的信号——
+ * 进程就摆在那儿，谁也说不出第二个解释。 */
+table.pkg-table .run-dot {
+  display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+  background: #2ea043; margin-right: 6px; vertical-align: middle;
+}
 table.pkg-table td.mono {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 table.pkg-table td .hint { margin-top: 2px; font-size: 12px; word-break: break-word; }
-/* 系统自带 / 自动依赖的行：包名压暗。这类行没有卸载按钮，视觉上也要先退一步，
- * 否则一眼扫过去和「我装的」没区别，人会以为按钮只是没渲染出来。 */
+/* 副行（装于日期 / 禁卸理由）压成一行：几行文字各自折成两行会让整张表
+ * 高低不齐。完整理由还在 title 里，悬停能看全。 */
+table.pkg-table .pkg-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 系统组件 / 库：没有卸载按钮，视觉上先退一步，
+ * 否则一眼扫过去和能卸的没区别，人会以为按钮只是没渲染出来。 */
 table.pkg-table tr.pkg-row-off .pkg-name { color: var(--muted); font-weight: 400; }
 
 /* 卸载确认弹窗里的「连带删除」清单：包名等宽、可换行、限高滚动。

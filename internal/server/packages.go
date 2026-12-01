@@ -26,29 +26,28 @@ func (s *Server) handlePackageList(w http.ResponseWriter, r *http.Request) {
 			"reason": pkgmgr.ErrUnsupported.Error()})
 		return
 	}
-	origin := pkgmgr.CurrentOrigin()
 	items, err := pkgmgr.List(r.URL.Query().Get("q"))
 	if err != nil {
 		fail(w, http.StatusInternalServerError, codeInternalError, err.Error())
 		return
 	}
-	// 三类分开计数：界面上「我装的 N 个 / 系统 M 个」比一个总数有用得多。
-	var totalKB, appKB int64
-	counts := map[string]int{"app": 0, "system": 0, "dep": 0}
+	// 三类分开计数：界面上「可卸载 N 个 / 自动依赖 M 个 / 系统组件 K 个」
+	// 比一个总数有用得多——用户要的是「哪个能删」。
+	var totalKB, freeKB int64
+	counts := map[string]int{"free": 0, "dep": 0, "system": 0}
 	for _, p := range items {
 		totalKB += p.SizeKB
 		counts[string(p.Kind)]++
-		if p.Kind == pkgmgr.KindApp {
-			appKB += p.SizeKB
+		if p.Kind == pkgmgr.KindFree {
+			freeKB += p.SizeKB
 		}
 	}
 	ok(w, map[string]any{
 		"items":     items,
 		"supported": true,
-		"origin":    origin,
 		"counts":    counts,
 		"total_kb":  totalKB,
-		"app_kb":    appKB,
+		"free_kb":   freeKB,
 		"count":     len(items),
 	})
 }

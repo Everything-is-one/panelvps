@@ -52,8 +52,9 @@ type Package struct {
 	// Section 是 dpkg 的软件分类（libs / admin / editors…）。库文件永远不会
 	// 被算作「你装的」，见 isLibrarySection。
 	Section string `json:"section,omitempty"`
-	// Kind 是「谁装的」：app（有证据是你装的）/ system（系统自带或无法归因）
-	// / dep（自动依赖）。前端默认只列 app，其余两类灰化或隐藏。
+	// Kind 是「能不能卸」：free（普通软件）/ dep（自动依赖）/ system（系统
+	// 组件，禁卸）。面板不判断「谁装的」——那件事在日志里查不出来，理由见
+	// classify.go 顶部。
 	Kind Kind `json:"kind"`
 	// Manual 表示 apt 没有把它标成自动安装。注意它并不等于「用户装的」：
 	// 装机时 debootstrap 直接用 dpkg 解包、不走 apt，那些基础包同样没有
@@ -61,6 +62,9 @@ type Package struct {
 	Manual bool `json:"manual"`
 	// Protected 非空时禁止卸载，内容是原因。
 	Protected string `json:"protected,omitempty"`
+	// Running 表示此刻有进程正从这个包的可执行文件跑着。这是列表里唯一
+	// 不靠推断的信号：进程在 /proc 里摆着，不存在「谁装的」那种歧义。
+	Running bool `json:"running,omitempty"`
 }
 
 // PurgePreview 是一次卸载模拟的结果。
@@ -129,7 +133,7 @@ func List(q string) ([]Package, error) {
 	auto := readAutoInstalled()
 	times := installTimes()
 	kernel := runningKernel()
-	hist := currentHistory()
+	running := runningPackages()
 
 	needle := strings.ToLower(strings.TrimSpace(q))
 	var res []Package
@@ -138,7 +142,8 @@ func List(q string) ([]Package, error) {
 			continue
 		}
 		p.InstalledAt = times[p.Name]
-		res = append(res, applyClass(p, auto[p.Name], kernel, hist))
+		p.Running = running[p.Name]
+		res = append(res, applyClass(p, auto[p.Name], kernel))
 	}
 	// 体积降序：想看「谁在吃磁盘」时不用再排一次。
 	sort.Slice(res, func(i, j int) bool {
@@ -273,9 +278,9 @@ func Preview(name string) (*PurgePreview, error) {
 	if err := validName(name); err != nil {
 		return nil, err
 	}
-	// 不是「自己装的」就别往下走了：系统包、自动依赖一律不给卸。
+	// 系统组件就别往下走了：必需的、库、内核、SSH 一律不给卸。
 	// 放在 apt 模拟之前，省掉几秒钟的 Reading package lists。
-	if p, ok := classifyByName(name); ok && p.Kind != KindApp {
+	if p, ok := classifyByName(name); ok && p.Kind == KindSystem {
 		return &PurgePreview{Package: name, Blocked: p.Protected + "。已阻止。"}, nil
 	}
 	out, err := exec.Command("apt-get", "-s", "purge", name).CombinedOutput()
@@ -317,8 +322,52 @@ func Preview(name string) (*PurgePreview, error) {
 	if len(hit) > 0 {
 		res.Protected = hit
 		res.Blocked = "会连带删除系统必需包：" + strings.Join(hit, "、") + "。已阻止。"
+		return res, nil
+	}
+	// 黑名单只列了「删了必炸」的那几个，dpkg 自己的优先级还没查。
+	// 放宽到「自动依赖也能卸」之后，连带清单更容易扫到别人，所以再按
+	// Priority / Essential 过一遍：required、important 出现在清单里，
+	// 同样一步都不走。
+	if more := priorityHits(res.Removes, name); len(more) > 0 {
+		res.Protected = append(res.Protected, more...)
+		res.Blocked = "会连带删除系统必需包：" + strings.Join(more, "、") + "。已阻止。"
 	}
 	return res, nil
+}
+
+// priorityHits 在连带清单里找 dpkg 标为 required / important / Essential 的包。
+//
+// 跳过 target 自己（它已经在上面单独判过），批量问一次 dpkg，
+// 免得几十个包挨个 fork 一遍。
+func priorityHits(removes []string, target string) []string {
+	var names []string
+	for _, r := range removes {
+		if r != target {
+			names = append(names, r)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	args := append([]string{"-W", "-f", "${Package}\t${Priority}\t${Essential}\n"}, names...)
+	out, _ := exec.Command("dpkg-query", args...).Output() // 有包查不到时会返回非零，已安装的仍然照常输出
+	var hits []string
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Split(strings.TrimSpace(line), "\t")
+		if len(f) < 3 {
+			continue
+		}
+		name, prio, ess := strings.TrimSpace(f[0]), strings.TrimSpace(f[1]), strings.TrimSpace(f[2])
+		switch {
+		case ess == "yes":
+			hits = append(hits, name+"（Essential）")
+		case prio == "required":
+			hits = append(hits, name+"（Priority: required）")
+		case prio == "important":
+			hits = append(hits, name+"（Priority: important）")
+		}
+	}
+	return hits
 }
 
 // parseSimulation 解析 apt-get -s 的输出。
@@ -415,7 +464,7 @@ func Purge(ctx context.Context, name string, autoRemove bool, log func(string)) 
 		return err
 	}
 	// 与 Preview 同一道闸：接口可以被直接调用，不能指望前端一定灰化过。
-	if p, ok := classifyByName(name); ok && p.Kind != KindApp {
+	if p, ok := classifyByName(name); ok && p.Kind == KindSystem {
 		return fmt.Errorf("拒绝卸载 %s：%s", name, p.Protected)
 	}
 	if why, ok := hardProtected[name]; ok {
@@ -457,6 +506,56 @@ func runApt(ctx context.Context, log func(string), args ...string) error {
 		return fmt.Errorf("apt-get %s 失败: %s", strings.Join(args, " "), firstLine(string(out), err))
 	}
 	return nil
+}
+
+// runningPackages 返回「此刻有进程从它的可执行文件跑起来」的包名集合。
+//
+// 用户问「我装的东西在哪」，多数时候问的其实是「我跑着的东西在哪」。
+// 这和「谁装的」不同：/proc 里的进程是既成事实，不存在归因歧义。
+//
+// 一次 dpkg -S 把几百个路径一起问掉，不挨个 fork——按 PID 逐个反查在
+// 一个有一百多个进程的机器上要几百毫秒，还只是这一个接口。
+func runningPackages() map[string]bool {
+	res := map[string]bool{}
+	links, _ := filepath.Glob(filepath.Join("/proc", "[0-9]*", "exe"))
+	seen := map[string]bool{}
+	var paths []string
+	for _, l := range links {
+		target, err := os.Readlink(l)
+		if err != nil {
+			continue // 进程已退出、或没有权限（别的用户的进程）
+		}
+		target = strings.TrimSuffix(target, " (deleted)")
+		if !strings.HasPrefix(target, "/") || seen[target] {
+			continue
+		}
+		seen[target] = true
+		paths = append(paths, target)
+		if len(paths) >= 400 {
+			break
+		}
+	}
+	if len(paths) == 0 {
+		return res
+	}
+	out, _ := exec.Command("dpkg", append([]string{"-S"}, paths...)...).Output()
+	for _, line := range strings.Split(string(out), "\n") {
+		// 输出形如 "nginx: /usr/sbin/nginx"，多归属是 "a, b: /usr/bin/x"。
+		idx := strings.Index(line, ": ")
+		if idx <= 0 {
+			continue
+		}
+		for _, n := range strings.Split(line[:idx], ",") {
+			n = strings.TrimSpace(n)
+			if i := strings.LastIndex(n, ":"); i > 0 {
+				n = n[:i] // 去掉 :amd64
+			}
+			if n != "" && pkgRe.MatchString(n) {
+				res[n] = true
+			}
+		}
+	}
+	return res
 }
 
 // Owner 反查某个进程属于哪个包。

@@ -1,26 +1,39 @@
 package pkgmgr
 
-// 「谁装的」这件事的分层。
+// 「哪些能卸」这件事的分层。
 //
-// 走过的弯路记在这里，免得下次又绕回去：
+// 这里曾经想回答的是另一个问题——「哪些是你装的」。为它绕了三次弯路，都记在
+// 下面，免得下次又绕回去：
 //
-// v0.4.15 用 Manual = !auto（读 /var/lib/apt/extended_states）判「用户装的」。
-// 错在装机时 debootstrap 用 dpkg 直接解包基础系统、不走 apt，那些包在该文件里
-// 根本没有记录，于是 bash / coreutils / perl-base 全被判成「手动安装」——
-// 真机上 apt-mark showmanual 常态输出 100+ 个包也是这个原因：它表示「不会被
-// autoremove 删掉」，不是「用户装的」。
+// v0.4.15 拿 apt 的手动标记判「用户装的」（/var/lib/apt/extended_states 里
+// Auto-Installed: 0）。错在 debootstrap 用 dpkg 直接解包基础系统、不走 apt，
+// 那些包在该文件里根本没有记录，于是 bash / coreutils / perl-base 全被算成
+// 「手动安装」——apt-mark showmanual 在一台干净的机器上常态输出 100 多个包，
+// 也是这个原因：它表示「不会被 autoremove 删掉」，不是「用户装的」。
 //
-// v0.4.16 换成安装时间：拿 /var/log/dpkg.log 里首个 install 簇当「装机时段」，
-// 之后装的算用户装的。这个更糟——它把「包什么时候出现在磁盘上」当成了
-// 「谁要的」。一次 apt upgrade 顺手带进来的新包（libssl3、libsystemd-shared、
-// libgnutls30 这类库）写的也是 install 记录，和用户主动装的一模一样；而且
-// 装机分几个阶段，簇尾常常落在装机中途，后面那半天装的东西全被认成用户的。
+// v0.4.16 换成安装时间：拿 /var/log/dpkg.log 里首个 install 簇当「装机时段」。
+// 这个更糟——它把「包什么时候出现在磁盘上」当成了「谁要的」。一次 apt upgrade
+// 顺手带进来的新包（libssl3、libsystemd-shared 这类库）写的也是 install 记录，
+// 和用户主动装的一模一样；而且装机分几个阶段，簇尾常常落在装机中途。
 //
-// 现在的判据只认一个事实：apt 的历史记录里，有没有一笔事务把你这个包
-// 「点名」装上。见 aptlog.go。
+// v0.4.17 换成 apt 自己的历史记录 /var/log/apt/history.log：Install: 那一行里
+// 不带 ", automatic" 的，就是这笔事务里被命令行点名的包。判据在单机上没错，
+// 错在**「被点名的」不等于「你点的名」**。VPS 镜像构建时 apt 就是这么跑的
+// （fai / debootstrap / pkgsel），记录随镜像一起带到新机器上，命令行和你自己
+// 敲的一模一样：
 //
-// 默认方向也随之反转：**没有确凿证据就是系统包**。误判成系统包只是少一个
-// 可卸的入口；误判成用户装的，代价是一台起不来的机器。
+//	Commandline: apt-get -y install intel-microcode locales vim wget cloud-init ...
+//
+// 于是一台「只装了 xray 和 vnc」的机器，列表里冒出四百多个「你装的」包。
+// 日志里没有任何字段能区分「镜像构建脚本」和「真人」——这不是判据没调好，
+// 是这个数据源根本不支持这个问题。
+//
+// 所以 v0.4.18 起面板不再猜归属，只回答两个答得出来的问题：
+//
+//	1. 这个包能不能卸——结构上的事实：它承担系统职能吗、是不是库。
+//	2. 它什么时候来的——dpkg 日志里的首次安装时间，摆出来让人自己看。
+//
+// 「我装了什么」交给软件商店的「已安装」：那是清单交叉比对，不靠推断。
 
 import (
 	"bufio"
@@ -35,105 +48,50 @@ import (
 	"time"
 )
 
-// Kind 是一个包在「谁装的」问题上的分类。
+// Kind 是一个包在「能不能卸」问题上的分类。
 type Kind string
 
 const (
-	// KindApp 有证据表明是用户主动安装的，默认唯一可卸载的一类。
-	KindApp Kind = "app"
-	// KindSystem 系统自带、系统必需，或无法归因：一律不给卸。
-	KindSystem Kind = "system"
-	// KindDep 作为别人的依赖被自动装进来的，跟着主包走，不单独卸。
+	// KindFree 不承担系统职能的普通软件，可以单独卸掉。
+	KindFree Kind = "free"
+	// KindDep 被 apt 标记为自动安装的依赖。可以卸，但通常随主包一起清理，
+	// 单独删它一般没有意义——真删了，apt 会连带删掉依赖它的软件，预览里看得到。
 	KindDep Kind = "dep"
+	// KindSystem 系统组件：Essential / required / important / 硬黑名单 / 当前
+	// 内核 / 库文件。一律不给卸载入口。
+	KindSystem Kind = "system"
 )
-
-// Origin 说明「我装的」这一类是怎么判出来的，给界面展示依据用。
-type Origin struct {
-	// Known 为 false 表示读不到 apt 记录，此时所有包都按系统包处理。
-	Known bool `json:"known"`
-	// Basis 是判据来源：apt-history | unknown。
-	Basis string `json:"basis"`
-	// Since 是 apt 记录覆盖到的最早时间；早于它的安装无法归因。
-	Since int64 `json:"since,omitempty"`
-	// Explicit 是被点名安装过的包数量，用于界面上的「依据」说明。
-	Explicit int `json:"explicit"`
-	// Note 是直接给前端显示的一句话，前端不用自己拼。
-	Note string `json:"note"`
-}
-
-// CurrentOrigin 返回当前机器的归因依据。
-func CurrentOrigin() Origin {
-	h := currentHistory()
-	if h == nil || !h.found {
-		return Origin{
-			Basis: "unknown",
-			Note:  "读不到 apt 的安装记录（/var/log/apt/history.log 不存在或已清空）",
-		}
-	}
-	note := "依据 apt 安装记录：只把「记录里被点名安装、且不是库文件」的包算作你装的"
-	if h.since > 0 {
-		note += "；记录覆盖自 " + time.Unix(h.since, 0).Format("2006-01-02") +
-			" 起，更早安装的包无法归因"
-	}
-	return Origin{
-		Known:    true,
-		Basis:    "apt-history",
-		Since:    h.since,
-		Explicit: len(h.explicit),
-		Note:     note,
-	}
-}
 
 // isLibrarySection 判断这个包是不是库文件。
 //
-// 库在概念上就不可能是「你装的软件」：它一定是被某个程序依赖着才存在。
-// 即使某人真的 `apt install libssl3`，面板也不该给他一个卸载按钮。
+// 库在概念上就不可能是「能单独卸的软件」：它一定是被某个程序依赖着才存在。
+// 即使某人真的 `apt install libssl3`，面板也不该给他一个卸载按钮——
+// 卸掉之后某个程序会安静地起不来，而不是报错。
 func isLibrarySection(section string) bool {
 	s := strings.ToLower(strings.TrimSpace(section))
 	return s == "libs" || s == "oldlibs" || s == "libdevel"
 }
 
 // applyClass 给一个包定性。kernel 是当前内核版本，用于识别「正在跑的内核」。
-func applyClass(p Package, auto bool, kernel string, h *aptHistory) Package {
+func applyClass(p Package, auto bool, kernel string) Package {
 	p.Manual = !auto
 
 	// 硬性不可卸：Essential / required / important / 黑名单 / 当前内核。
-	// 这一层与「谁装的」无关，任何情况下都先拦。
 	if why := protectedReason(p, kernel); why != "" {
 		p.Kind = KindSystem
 		p.Protected = why
 		return p
 	}
-	// 没有 apt 记录就没有任何归因依据。全部按系统包处理，界面会说明原因。
-	if h == nil || !h.found {
+	if isLibrarySection(p.Section) {
 		p.Kind = KindSystem
-		p.Protected = "无法判定安装来源（这台机器没有 apt 安装记录）"
-		return p
-	}
-	if h.explicit[p.Name] {
-		// 点名装过一个库文件，仍不给卸载入口：它一定是被谁依赖着的。
-		if isLibrarySection(p.Section) {
-			p.Kind = KindSystem
-			p.Protected = "库文件（" + p.Section + "），不提供卸载入口"
-			return p
-		}
-		p.Kind = KindApp
+		p.Protected = "库文件（" + p.Section + "），由依赖它的程序带进来，不单独卸载"
 		return p
 	}
 	if auto {
 		p.Kind = KindDep
-		p.Protected = "自动依赖，随主包一起清理"
 		return p
 	}
-	p.Kind = KindSystem
-	// 早于日志覆盖范围的包连「有没有被点名」都查不到，理由要说准，
-	// 别让用户以为面板查过了。
-	if h.since > 0 && p.InstalledAt > 0 && p.InstalledAt < h.since {
-		p.Protected = "安装于 " + time.Unix(p.InstalledAt, 0).Format("2006-01-02") +
-			"，早于 apt 记录覆盖范围，无法归因"
-		return p
-	}
-	p.Protected = "系统自带（apt 记录里没有你主动安装的请求）"
+	p.Kind = KindFree
 	return p
 }
 
@@ -158,7 +116,7 @@ func classifyByName(name string) (Package, bool) {
 		Section:     strings.TrimSpace(f[3]),
 		InstalledAt: installTimes()[name],
 	}
-	return applyClass(p, readAutoInstalled()[name], runningKernel(), currentHistory()), true
+	return applyClass(p, readAutoInstalled()[name], runningKernel()), true
 }
 
 var (
@@ -171,7 +129,8 @@ var (
 // installTimes 返回「包名 → 首次安装时间（unix 秒）」。
 //
 // 只用于界面上的「装于 X」——让人能自己核对时间线。它**不参与**判定：
-// 时间说明包什么时候落到磁盘上，说明不了是谁要的。
+// 时间说明包什么时候落到磁盘上，说明不了是谁要的。但它本身是个事实，
+// 而且很有用：一台机器上四百个包挤在同一天，那天的含义不言自明。
 func installTimes() map[string]int64 {
 	timesMu.Lock()
 	defer timesMu.Unlock()
