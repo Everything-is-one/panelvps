@@ -467,14 +467,21 @@ table.clients td { vertical-align: middle; }
 .card > table:not([class]) tr:last-child td { border-bottom: 0; }
 .card > table:not([class]) tr:hover td { background: transparent; }
 
-/* 概览「系统环境」里挂在时区/本地时间下面的小字：
-   「现在 22:58:31」和「你的本地 22:58:31」都要弱于主值，否则一眼看过去
-   两行数字抢同一个注意力。单独一行是因为 960 宽下 164px 标签列剩下的
+/* 概览「系统环境」里挂在时区下面的小字：「现在 22:58:31」要弱于主值，
+   否则两行数字抢同一个注意力。单独一行是因为 960 宽下 164px 标签列剩下的
    空间放不下「时区名 + 偏移 + 时刻」，硬挤会折成两行还更难读。 */
 .tz-now, .tz-mine {
   display: block; margin-top: 3px;
   color: var(--muted-2); font-size: 12px; font-weight: 400;
   letter-spacing: .02em; font-variant-numeric: tabular-nums;
+}
+
+/* 已用流量下面那行上传 / 下载明细：服务商按双向计费时要能和账单核对，
+   但主数字才是「超没超额」的答案，明细只做背景信息，别抢注意力。 */
+.traffic-split {
+  margin-top: 2px;
+  color: var(--muted-2); font-size: 12px; font-weight: 400;
+  font-variant-numeric: tabular-nums;
 }
 
 /* ---------- 徽标、提示 ---------- */
@@ -762,6 +769,15 @@ table.users-table td > div:not(.row) {
 /* 已用流量是「123.9 MB / 200.0 GB」这种窄列里放不下的等宽串，
  * nowrap 会直接压到到期列上；允许在「/」前后折成两行更稳妥。 */
 table.users-table td.mono { white-space: normal; }
+
+/* 上传 / 下载明细同理，而且更不能截：上面那条「一律单行 + 省略号」会把
+ * 「下载 204.8…」裁掉，等于只显示了半个需求。折行只允许发生在「 · 」处，
+ * 每个方向的数字与单位整体不拆。 */
+table.users-table td > div.traffic-split {
+  overflow: visible; white-space: normal;
+}
+.traffic-split > span { white-space: nowrap; }
+.traffic-split > span.sep { white-space: normal; }
 
 /* 窄屏下不能沿用 store-table 「收起第 2、5 列」的分支——那会连
  * 「所属入站」和「状态」一起藏掉。这里保留全部列，只按比例压窄。 */

@@ -1375,7 +1375,9 @@ function resetHint(c) {
 }
 
 function usedCell(c) {
-  const used = fmtBytes(c.up + c.down);
+  const up = c.up || 0;
+  const down = c.down || 0;
+  const used = fmtBytes(up + down);
   const td = el("td", { class: "mono", text: c.total_bytes > 0 ? used + " / " + fmtBytes(c.total_bytes) : used });
   // 「按月」和「一次性」必须一眼能分：同样是 0 / 200 GB，一个会回血，
   // 一个用完就断，用户被断线时的第一反应完全不同。
@@ -1387,12 +1389,35 @@ function usedCell(c) {
   } else if (c.total_bytes > 0) {
     td.title = "一次性配额，用完为止，不会按月恢复";
   }
+  // 上传 / 下载拆开列：不少服务商按双向计费，对账单时得能拿这两个数自己核。
+  // 上面的合计数就是 up + down，与 statusBadge 判「已超额」用的是同一个口径。
+  const split = trafficSplit(c);
+  td.appendChild(split);
   const hint = resetHint(c);
   if (hint) {
     td.appendChild(el("div", { class: "hint pkg-sub", text: "上次 " + hint, title: "上次清零：" + hint }));
     td.title = (td.title ? td.title + " · " : "") + "上次清零：" + hint;
   }
   return td;
+}
+
+// trafficSplit 给「已用流量」补一行上传 / 下载明细。
+// 合计与 quota 判定都按双向（up + down）算，这里把两个方向摊开，
+// 避免只看一个总数时误以为是单向用量。
+function trafficSplit(c) {
+  const up = c.up || 0;
+  const down = c.down || 0;
+  // fmtBytes(0) 是 "0"，明细里补成 "0 B"，两个方向并排时不至于看起来像缺了单位
+  const b = (n) => (n > 0 ? fmtBytes(n) : "0 B");
+  // 每个方向各自 nowrap：列窄时只允许在「 · 」处折行，
+  // 不能让「204.8」和「MB」被拆到两行（数字和单位必须是一个整体）。
+  const line = el("div", { class: "hint mono traffic-split" }, [
+    el("span", { text: "上传 " + b(up) }),
+    el("span", { class: "sep", text: " · " }),
+    el("span", { text: "下载 " + b(down) }),
+  ]);
+  line.title = "配额按上传 + 下载（双向）合计：上传 " + b(up) + "，下载 " + b(down);
+  return line;
 }
 
 function inboundCard(ib, data) {
@@ -1410,6 +1435,7 @@ function inboundCard(ib, data) {
     if (c.cycle === "monthly") {
       quotaCell.appendChild(el("span", { class: "cycle-tag", text: "按月" }));
     }
+    quotaCell.appendChild(trafficSplit(c));
     const lastReset = resetHint(c);
     if (lastReset) quotaCell.title = "上次清零：" + lastReset;
     const actions = el("div", { class: "row" }, [
@@ -1432,7 +1458,9 @@ function inboundCard(ib, data) {
 
   const table = el("table", { class: "clients" }, [
     el("thead", {}, [el("tr", {}, [
-      el("th", { text: "用户" }), el("th", { text: "已用流量" }), el("th", { text: "到期" }),
+      el("th", { text: "用户" }),
+      el("th", { text: "已用流量", title: "上传 + 下载（双向）合计；下行一栏的数字是各自方向的用量" }),
+      el("th", { text: "到期" }),
       el("th", { text: "状态" }), el("th", { text: "" }),
     ])]),
     el("tbody", {}, rows.length ? rows : [el("tr", {}, [el("td", { colspan: "5", class: "muted", text: "暂无用户" })])]),
@@ -1829,7 +1857,14 @@ function clientForm(ib, existing) {
     el("label", { class: "row", style: "margin-top:4px" }, [enabled, el("span", { text: "启用该用户" })]),
     el("div", { class: "actions" }, [submit, resetTraffic]),
     isEdit && resetHint(existing)
-      ? el("div", { class: "hint", text: "上次清零：" + resetHint(existing) + "（现在 " + fmtBytes(existing.up + existing.down) + "）" })
+      ? el("div", {
+        class: "hint",
+        // 合计用等号摊开成两个方向：重置前想估算重来一次的额度，得知道
+        // 用量是「下载为主」还是「上传为主」，光看一个总数看不出来。
+        text: "上次清零：" + resetHint(existing) + "（现在 "
+          + fmtBytes(existing.up + existing.down)
+          + " = 上传 " + fmtBytes(existing.up) + " + 下载 " + fmtBytes(existing.down) + "）",
+      })
       : null,
     msg,
   ]);
@@ -1892,11 +1927,12 @@ function renderUsersView(root) {
     const mode = filter.value;
     const rows = [];
 
-    let total = 0, expired = 0, soon = 0, disabled = 0, traffic = 0;
+    let total = 0, expired = 0, soon = 0, disabled = 0, upTotal = 0, downTotal = 0;
     for (const ib of data.inbounds) {
       for (const c of ib.clients) {
         total++;
-        traffic += (c.up || 0) + (c.down || 0);
+        upTotal += c.up || 0;
+        downTotal += c.down || 0;
         const left = dayLeft(c.expires_at);
         if (!c.enabled) disabled++;
         else if (left !== null && left < 0) expired++;
@@ -1949,11 +1985,16 @@ function renderUsersView(root) {
     wrap.replaceChildren(rows.length
       ? el("table", { class: "data store-table users-table" }, [
         el("thead", {}, [el("tr", {}, ["用户", "所属入站", "已用流量", "到期", "状态", "操作"]
-          .map((h) => el("th", { text: h })))]),
+          .map((h) => el("th", h === "已用流量"
+            ? { text: h, title: "上传 + 下载（双向）合计；下面一行是上传 / 下载各自方向的用量" }
+            : { text: h })))]),
         el("tbody", {}, rows),
       ])
       : emptyHint(data.inbounds.length ? "没有符合条件的用户" : "还没有用户：先到「代理」页建一个入站，再给入站加用户"));
-    foot.textContent = "共 " + total + " 位用户 · 累计流量 " + fmtBytes(traffic)
+    // 上传 / 下载分开列：服务商按双向计费时，整机用量得能和后台账单对上。
+    // 用词与表格里的明细行保持一致（同一页不混用「上行/下行」）。
+    foot.textContent = "共 " + total + " 位用户 · 上传 " + fmtBytes(upTotal) + " · 下载 " + fmtBytes(downTotal)
+      + " · 合计 " + fmtBytes(upTotal + downTotal)
       + (rows.length !== total ? " · 当前筛出 " + rows.length + " 位" : "");
   };
 

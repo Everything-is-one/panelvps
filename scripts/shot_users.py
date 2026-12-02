@@ -16,7 +16,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from playwright.sync_api import sync_playwright
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web", "static")
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".workbuddy", "shot", "users-0419.png")
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".workbuddy", "shot", "users-0422.png")
 
 DEC1 = 1796083200      # 2026-12-01 00:00 +0800
 NOV30 = 1795982400     # 2026-11-30 12:00 +0800
@@ -56,7 +56,12 @@ INBOUND = {
 
 
 def payload():
-    return {"inbounds": [INBOUND], "public_port": 0}
+    return {
+        "inbounds": [INBOUND], "public_port": 0,
+        # 代理页读的是 data.status（xray 运行态）；缺这个对象整页渲染就停在 'available' 上
+        "status": {"available": True, "running": True, "version": "1.8.24",
+                   "uptime_sec": 97100, "last_error": ""},
+    }
 
 
 class H(SimpleHTTPRequestHandler):
@@ -101,6 +106,20 @@ def main():
         pg.evaluate("renderApp('users')")
         pg.wait_for_timeout(900)
         pg.screenshot(path=OUT, full_page=True)
+
+        # 窄屏：六列挤在一起，确认上传/下载那行不会把表格撑破
+        pg.set_viewport_size({"width": 960, "height": 900})
+        pg.wait_for_timeout(400)
+        pg.screenshot(path=OUT.replace(".png", "-960.png"), full_page=True)
+        pg.set_viewport_size({"width": 1440, "height": 900})
+        pg.wait_for_timeout(300)
+
+        # 代理页的入站卡片里同样有客户端流量表，口径必须一致
+        pg.evaluate("renderApp('proxy')")
+        pg.wait_for_timeout(900)
+        pg.screenshot(path=OUT.replace(".png", "-proxy.png"), full_page=True)
+        pg.evaluate("renderApp('users')")
+        pg.wait_for_timeout(700)
 
         # 编辑弹窗里也要能看到「上次清零」这一行
         pg.click("text=编辑 >> nth=0")
