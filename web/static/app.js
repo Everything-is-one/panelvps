@@ -1075,8 +1075,15 @@ function renderOverviewView(root) {
       const tzText = !hasOffset ? tzName
         : (tzName === "-" || tzName === "Local" ? fmtUTCOffset(d.tz_offset_sec)
           : tzName + "（" + fmtUTCOffset(d.tz_offset_sec) + "）");
-      // 服务器时间每秒走一格：用「服务器时刻 - 本机时刻」的差值校正，
-      // 浏览器时区与服务器不一致时显示的仍是服务器本地时间。
+      // 服务器时区偏移（秒）。拿不到时退回浏览器偏移，至少不会算出离谱的时间。
+      const srvOff = hasOffset ? d.tz_offset_sec : -new Date().getTimezoneOffset() * 60;
+      // 「你的本地」与服务器是否同一时区：不同才需要并排显示，同一条就没什么可对照的。
+      const offDiffers = Math.abs(srvOff - (-new Date().getTimezoneOffset() * 60)) >= 60;
+
+      // 服务器时间每秒走一格：用「服务器时刻 - 本机时刻」的差值校正，并按
+      // 服务器时区换算墙钟（见 serverWall）。时区行里的「现在」和本地时间
+      // 行走同一个数字，省得两处对不上。
+      const tzNow = el("span", { class: "tz-now mono" });
       const clock = el("td", { class: "mono" });
       const rows = [
         ["主机名", o.hostname],
@@ -1084,23 +1091,37 @@ function renderOverviewView(root) {
         ["内核", o.kernel],
         ["架构", o.arch],
         ["CPU 核数", o.cpu_cores ? String(o.cpu_cores) : "-"],
-        ["时区", tzText],
         ["运行环境", d.cgroup ? "cgroup " + d.cgroup : "-"],
       ];
       sysBody.replaceChildren.apply(sysBody, rows.map(([k, v]) =>
         el("tr", {}, [el("th", { text: k }), el("td", { class: "mono", text: String(v || "-") })])));
+
+      // 时区行：名字 + 偏移 + 服务器现在几点。
+      // 只写「Asia/Shanghai（UTC+08:00）」时，要拿日志时间戳对照还得自己换算；
+      // 把当前时刻直接摆在旁边，一眼就能和自己的表对上。
+      const tzCell = el("td", {}, [el("span", { class: "mono", text: tzText }), tzNow]);
+      sysBody.appendChild(el("tr", {}, [el("th", { text: "时区" }), tzCell]));
+
       // 时间行单独插，之后只改文本不再重建表格
       sysBody.appendChild(el("tr", {}, [el("th", { text: "本地时间" }), clock]));
       if (typeof d.unix === "number" && d.unix > 0) {
         const drift = d.unix * 1000 - Date.now();
         const tick = () => {
           if (!alive()) { clearInterval(clockTimer); return; }
-          clock.textContent = fmtClock(new Date(Date.now() + drift));
+          const w = serverWall(drift, srvOff);
+          tzNow.textContent = "现在 " + w.time;
+          clock.replaceChildren(document.createTextNode(w.date + " " + w.time));
+          if (offDiffers) {
+            // 时区不同才有意义：把「你的本地」摆在后面，差值写清楚，
+            // 免得看到一个 22:58 就以为服务器也是这个点。
+            clock.appendChild(el("span", { class: "tz-mine", text: "你的本地 " + fmtHMSText(new Date()) }));
+          }
         };
         tick();
         if (clockTimer) clearInterval(clockTimer);
         clockTimer = setInterval(tick, 1000);
       } else if (d.local_time) {
+        tzNow.textContent = "现在 " + String(d.local_time).slice(-8);
         clock.textContent = d.local_time;
       } else {
         clock.textContent = "-";
@@ -1120,10 +1141,14 @@ function renderOverviewView(root) {
       const s = data.metrics || {};
       memSnap = s; // 内存浮层用它渲染「已用」的构成
       loaded = true;
+      // 有没有读数看 cpu_ready，不看 cpu_pct 的真假值：
+      // 空闲机器算出来就是 0%，以前会被当成「没数据」画成一条杠。
+      const cpuReady = s.cpu_ready !== false;
+      const cpuPct = num(s.cpu_pct);
       grid.replaceChildren(
-        statCard("CPU", s.cpu_pct ? num(s.cpu_pct).toFixed(1) + "%" : "—",
+        statCard("CPU", cpuReady ? cpuPct.toFixed(1) + "%" : "—",
           (s.container ? "宿主负载 " : "负载 ") + num(s.load1).toFixed(2) + " / " + num(s.load5).toFixed(2) + " / " + num(s.load15).toFixed(2),
-          Math.round(num(s.cpu_pct)), "cpu"),
+          cpuReady ? Math.round(cpuPct) : 0, "cpu"),
         statCard("内存", fmtBytes(s.mem_used), memLegend(s), memBars(s), "mem"),
         statCard("磁盘", fmtBytes(s.disk_used), "共 " + fmtBytes(s.disk_total), pct(s.disk_used, s.disk_total), "disk"),
         statCard("面板占用", fmtBytes(s.panel_rss), num(s.goroutines) + " goroutines"),
@@ -2004,11 +2029,33 @@ function fmtTime(s) {
     " " + p(d.getHours()) + ":" + p(d.getMinutes());
 }
 
-// fmtClock 把 Date 打成「YYYY-MM-DD HH:MM:SS」，用于系统环境里的本地时间。
+// fmtClock 把 Date 打成「YYYY-MM-DD HH:MM:SS」（按浏览器时区）。
 function fmtClock(d) {
   const p = (n) => String(n).padStart(2, "0");
   return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) +
     " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+}
+
+// fmtHMSText 只取「HH:MM:SS」，用于并排显示用户自己的本地时刻。
+function fmtHMSText(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+}
+
+// serverWall 把「现在 + 时钟漂移 + 服务器时区偏移」换算成服务器的墙钟。
+//
+// 不能直接 `new Date(now + drift).getHours()`：getHours 用的是**浏览器**时区。
+// VPS 大多跑 UTC，用户在国内是 UTC+8，那样算出来的是用户自己的时间——屏幕上
+// 「时区 UTC（UTC+00:00）」和「本地时间 22:58」并排放着，两个数互相矛盾，
+// 而且看着还挺像对的。先把偏移加到时间戳上，再一律用 getUTC* 读，
+// 得到的才是服务器时区里的年月日时分秒。
+function serverWall(driftMs, offSec) {
+  const d = new Date(Date.now() + driftMs + offSec * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  return {
+    date: d.getUTCFullYear() + "-" + p(d.getUTCMonth() + 1) + "-" + p(d.getUTCDate()),
+    time: p(d.getUTCHours()) + ":" + p(d.getUTCMinutes()) + ":" + p(d.getUTCSeconds()),
+  };
 }
 
 // fmtUTCOffset 把秒级偏移打成 UTC+08:00 / UTC-05:30。

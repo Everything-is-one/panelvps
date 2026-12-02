@@ -9,6 +9,7 @@
 //	panelvps info             打印运行时路径与账号概况
 //	panelvps init             创建管理员账号
 //	panelvps reset-password   重置管理员密码为随机值
+//	panelvps app list|install 复用商店清单装软件（安装脚本用它预装 Xray）
 package main
 
 import (
@@ -82,6 +83,8 @@ func main() {
   check             只检查配置能否解析，不改任何文件（安装脚本启动前用）
   init              创建管理员账号（已存在则跳过）
   reset-password    重置管理员密码为随机值
+  app               复用软件商店清单装软件，安装脚本用它预装 Xray
+                    panelvps app list | panelvps app install xray
   relay             前台运行一条端口转发（不需要配置文件与数据库）
                     panelvps relay -listen :8443 -to 1.2.3.4:443 [-udp]
 
@@ -112,6 +115,9 @@ func main() {
 		err = runInit(*cfgPath, *username, *dbOverride)
 	case "reset-password":
 		err = runResetPassword(*cfgPath, *username, *dbOverride, *newPassword)
+	case "app":
+		// 位置参数在 flag 包里被原样留在 fs.Args()，`app install xray` 走这条
+		err = runAppCmd(fs.Args())
 	default:
 		fs.Usage()
 		os.Exit(2)

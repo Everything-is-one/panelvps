@@ -21,6 +21,7 @@
 #   --token TOKEN  私有仓库的 GitHub token（走 API；不建议在命令行明文传）
 #   --check        只体检环境，不安装
 #   --public       安装后监听 0.0.0.0，可通过 IP:端口 直接访问
+#   --no-xray      不预装 Xray（默认会顺手装好）
 #   --keep         保留临时目录，便于排查
 #   -h, --help     显示帮助
 
@@ -33,6 +34,7 @@ TOKEN="${GH_TOKEN:-}"
 KEEP=0
 CHECK_ONLY=0
 PUBLIC=0
+NO_XRAY=0
 
 die() { echo "错误: $*" >&2; exit 1; }
 info() { echo "[*] $*"; }
@@ -53,6 +55,7 @@ usage() {
   --ref REF      分支或 tag，默认 main；写 v* 时二进制锁定到该 tag
   --check        只体检环境，不安装
   --public       安装后监听 0.0.0.0，可通过 IP:端口 直接访问
+  --no-xray      不预装 Xray（默认会顺手装好）
   --keep         保留临时目录，便于排查
   -h, --help     显示帮助
 
@@ -68,6 +71,7 @@ while [[ $# -gt 0 ]]; do
         --token)  TOKEN="${2:?--token 需要值}"; shift 2 ;;
         --check)  CHECK_ONLY=1; shift ;;
         --public) PUBLIC=1; shift ;;
+        --no-xray) NO_XRAY=1; shift ;;
         --keep)   KEEP=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "未知参数: $1（--help 查看用法）" ;;
@@ -259,5 +263,6 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
 else
     INSTALL_ARGS=()
     [[ "$PUBLIC" -eq 1 ]] && INSTALL_ARGS+=(--public)
+    [[ "$NO_XRAY" -eq 1 ]] && INSTALL_ARGS+=(--no-xray)
     PV_BIN="$TMP/bin/panelvps" bash "$TMP/install.sh" "${INSTALL_ARGS[@]}"
 fi

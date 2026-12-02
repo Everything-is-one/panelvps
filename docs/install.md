@@ -1,7 +1,9 @@
 # 安装
 
 Debian 12 / Ubuntu 22.04+，amd64 与 arm64 均支持。安装脚本自动判断架构、下载对应
-二进制、校验 SHA256、装好 systemd 服务，最后把初始密码打印出来。
+二进制、校验 SHA256、装好 systemd 服务，最后把初始密码打印出来。默认还会把 Xray 一并
+装好（`/usr/local/bin/xray` + `/usr/local/share/xray`，来源是官方 Release 的 zip），
+装完就能在「代理」页建入站；不需要代理功能就加 `--no-xray`。
 
 ## 一键安装
 
@@ -30,6 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/Everything-is-one/panelvps/main/dep
 | `--ref TAG` | 锁定版本，脚本与二进制取同一个 tag |
 | `--base URL` | 换分发源，见「自建分发」 |
 | `--public` | 装完直接监听 `0.0.0.0`，可用 `IP:端口` 访问 |
+| `--no-xray` | 不预装 Xray（默认会装好，代理页开箱可用） |
 | `--check` | 只体检，不安装 |
 
 卸载走 `deploy/` 目录里的安装脚本，数据目录会保留：
@@ -92,7 +95,7 @@ sudo journalctl -u panelvps | grep 初始管理员     # 取初始密码
 | 防火墙后端 | 实际走 nftables 还是 iptables-legacy | ❌ none |
 | PTY | Web 终端能否连接 | ✅ 一般可用（需挂载 devpts） |
 | journald | 日志页与初始密码 | ✅ |
-| nginx / certbot / xray | 站点、证书、代理 | 需自行安装 |
+| nginx / certbot / xray | 站点、证书、代理 | 需自行安装（xray 安装脚本默认会装） |
 
 ### 能力不足时的替代路径
 

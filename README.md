@@ -18,7 +18,7 @@
   SQLite。不用装 Docker、Python、Node，也没有一堆容器要维护。
 - **小内存机器也跑得动**：空载 <50MB，512MB 的机器上还能留出空间跑站点和代理。
 - **装得快**：脚本自动识别架构、校验 SHA256、配好 systemd，10 秒内打印初始密码。默认只
-  监听 `127.0.0.1`，不裸奔。
+  监听 `127.0.0.1`，不裸奔。顺手还会把 Xray 装好（多一步十几 MB 的下载，`--no-xray` 可跳过）。
 - **不用再装 x-ui**：VLESS / VMess / Trojan / Shadowsocks 多用户、流量统计、配额与到期、
   分享链接与二维码，全在一个页面里。
 
@@ -33,7 +33,9 @@
 - **概览** —— CPU / 内存 / 磁盘实时趋势；内存把「已用 / 可回收 / 空闲」分段标出，已用与
   `free` 的 used 完全同口径（总量 - MemAvailable），悬停能看到它由进程匿名、tmpfs、内核、
   冷缓存各占多少——「面板比 htop 高」的那部分有处可查；磁盘卡直接
-  显示哪个目录占空间，点开逐层下钻到具体文件。
+  显示哪个目录占空间，点开逐层下钻到具体文件。系统环境里的时区带着服务器**当前时刻**
+  一起走秒，浏览器时区与服务器不同时再并排一行「你的本地」，对日志时间戳不用心算；
+  CPU 卡空闲时显示 0.0% 而不是一条「—」，因为 0% 是真的，没采到才该留白。
 - **文件 / 终端** —— 浏览编辑、上传下载、打包解压、回收站、按文件名搜索子目录；xterm.js +
   PTY，双标签独立会话，切走不断、断线重连。
 - **网站 / 安全** —— 静态 / PHP 建站、Nginx 配置生成与下发、证书申请；nftables / iptables
@@ -73,15 +75,16 @@ curl -fsSL https://raw.githubusercontent.com/Everything-is-one/panelvps/main/dep
 ```
 
 脚本会下载对应架构的二进制、校验 SHA256、装好 systemd 服务，最后把初始密码打印出来。
-默认只监听 `127.0.0.1:20873`，用 SSH 隧道访问：
+默认还会顺手把 **Xray 装好**（代理页离了它跑不起来），装完打开面板就能建入站，不用先去
+「软件」页点安装；不想要就加 `--no-xray`。默认只监听 `127.0.0.1:20873`，用 SSH 隧道访问：
 
 ```bash
 ssh -L 20873:127.0.0.1:20873 root@<服务器IP>
 # 浏览器打开 http://127.0.0.1:20873
 ```
 
-想用 `IP:端口` 直接打开，加 `--public`；锁定版本、容器环境、国内自建分发源等细节见
-[docs/install.md](docs/install.md)。
+想用 `IP:端口` 直接打开，加 `--public`；不预装 Xray 加 `--no-xray`；锁定版本、容器环境、
+国内自建分发源等细节见 [docs/install.md](docs/install.md)。
 
 > 面板自己不做 HTTPS。公网直连请在前面套一层 TLS 反向代理，或至少用 16 位以上随机密码，
 > 并只放行自己的出口 IP。
@@ -111,7 +114,7 @@ go build -trimpath -ldflags "-s -w" -o bin/panelvps ./cmd/panelvps
 交叉编译两个架构：`./scripts/build.sh`。
 
 ```
-cmd/panelvps/     CLI 入口（serve / init / info / check / reset-password / relay）
+cmd/panelvps/     CLI 入口（serve / init / info / check / reset-password / app / relay）
 internal/         认证、文件沙箱、防火墙、Xray、站点、商店、备份、自更新…
 web/              embed 的前端（零构建原生 JS + xterm.js）
 deploy/           systemd 单元、容器覆盖、安装与引导脚本

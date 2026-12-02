@@ -2,9 +2,10 @@
 # PanelVPS 安装 / 升级脚本（Debian / Ubuntu）
 #
 # 用法：
-#   sudo ./install.sh            安装或升级（保留数据）
+#   sudo ./install.sh            安装或升级（保留数据，默认预装 Xray）
 #   sudo ./install.sh --check    只体检环境，不安装
 #   sudo ./install.sh --public   监听 0.0.0.0，可通过 IP:端口 直接访问
+#   sudo ./install.sh --no-xray  不预装 Xray（省 15MB 下载与 40MB 内存）
 #   sudo ./install.sh --uninstall 卸载（保留 /opt/panelvps/data）
 #
 # 设计原则：幂等、失败即停、任何覆盖前先备份。
@@ -224,13 +225,16 @@ env_report() {
 # ---------- 参数 ----------
 ACTION="install"
 PUBLIC=0
+# 默认预装 Xray：面板的代理页离了它就是个空壳，而装面板的人九成是冲着代理来的。
+INSTALL_XRAY=1
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --check|check)  ACTION="--check"; shift ;;
         --uninstall)    ACTION="--uninstall"; shift ;;
         --public)       PUBLIC=1; shift ;;
+        --no-xray)      INSTALL_XRAY=0; shift ;;
         install)        ACTION="install"; shift ;;
-        -h|--help)      sed -n '2,12p' "$0"; exit 0 ;;
+        -h|--help)      sed -n '2,13p' "$0"; exit 0 ;;
         *)              die "未知参数: $1（--help 查看用法）" ;;
     esac
 done
@@ -420,6 +424,32 @@ if [[ "$CHECK_RC" -ne 0 ]]; then
 fi
 rm -f "$CHECK_OUT"
 
+# ---------- 预装 Xray ----------
+# 面板不自己解压安装包：下载官方 zip、挑出 xray 与 geo 数据、放到
+# /usr/local/bin 与 /usr/local/share/xray、停用随包安装的 xray.service
+# （面板自己 spawn 进程，两个实例会抢同一个端口）——这套步骤商店清单里
+# 已经写全了，这里直接调二进制复用它，避免 bash 里再抄一份会漂移的实现。
+#
+# 必须在 systemctl start 之前跑：面板启动时解析出 xray 路径并缓存，
+# 装完再启动才能一次到位，不用多一次重启。
+XRAY_STATE=""
+if [[ "$INSTALL_XRAY" -eq 1 ]]; then
+    info "预装 Xray（代理内核；不需要可加 --no-xray）"
+    if XRAY_OUT=$("$BIN" app install xray 2>&1); then
+        printf '%s\n' "$XRAY_OUT" | sed 's/^/  /'
+        ok "Xray 就绪：/usr/local/bin/xray"
+        XRAY_STATE="已就绪 /usr/local/bin/xray"
+    else
+        # 装不上不能挡住面板：下载源在 GitHub，国内机器时快时慢。
+        printf '%s\n' "$XRAY_OUT" | sed 's/^/  /'
+        warn "Xray 未装上（多为下载失败），面板本身不受影响。"
+        warn "之后可在面板「软件」页点安装重试，或重跑本脚本。"
+        XRAY_STATE="未安装（可在面板「软件」页重试）"
+    fi
+else
+    XRAY_STATE="已跳过（--no-xray）"
+fi
+
 info "启动服务"
 systemctl start panelvps
 
@@ -529,6 +559,9 @@ case "$LISTEN_ADDR" in
         ;;
 esac
 echo " 管理: 输入 panelvps 回车，打开管理菜单（启停 / 端口 / 重置密码 / BBR）"
+if [[ -n "$XRAY_STATE" ]]; then
+    echo " 代理: Xray ${XRAY_STATE}"
+fi
 echo "================================================"
 echo
 

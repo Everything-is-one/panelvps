@@ -16,13 +16,20 @@ import (
 
 // Snapshot 是一次采样结果。所有容量单位为字节。
 type Snapshot struct {
-	CPUPct     float64 `json:"cpu_pct"`
-	MemTotal   uint64  `json:"mem_total"`
-	MemUsed    uint64  `json:"mem_used"`
-	SwapTotal  uint64  `json:"swap_total"`
-	SwapUsed   uint64  `json:"swap_used"`
-	DiskTotal  uint64  `json:"disk_total"`
-	DiskUsed   uint64  `json:"disk_used"`
+	CPUPct    float64 `json:"cpu_pct"`
+	MemTotal  uint64  `json:"mem_total"`
+	MemUsed   uint64  `json:"mem_used"`
+	SwapTotal uint64  `json:"swap_total"`
+	SwapUsed  uint64  `json:"swap_used"`
+	DiskTotal uint64  `json:"disk_total"`
+	DiskUsed  uint64  `json:"disk_used"`
+	// CPUReady 表示 CPUPct 是「算出来的」而不是「还没采到」。
+	//
+	// 占用率靠两次 /proc/stat 的差值，第一次采样只能取基线。之前前端拿
+	// `cpu_pct` 的真假值判断有无数据，结果空闲机器上算出的 0%（真的 0）
+	// 也被当成「没数据」画成一条杠——空闲不是故障。现在把「有没有读数」
+	// 单独用一个字段表达，0% 就老实显示 0.0%。
+	CPUReady   bool    `json:"cpu_ready"`
 	Load1      float64 `json:"load1"`
 	Load5      float64 `json:"load5"`
 	Load15     float64 `json:"load15"`
@@ -98,18 +105,58 @@ type Collector struct {
 	lastIdle uint64
 	lastAll  uint64
 	primed   bool
+	// lastPct 是最近一次算出来的占用率，havePct 说明它是否可信。
+	// 两次采样落在同一个时钟节拍里（间隔极短、机器全闲）时 dAll 可能是 0，
+	// 这时沿用上一次的数，而不是把卡片打回「没数据」。
+	lastPct float64
+	havePct bool
 
 	// cgroup 口径的 CPU 累计时间（容器里才用）
 	cgPrimed bool
 	cgLastU  uint64
 	cgLastT  time.Time
+	cgLastPc float64
+	cgHave   bool
 }
 
-// New 创建采集器。
-func New() *Collector { return &Collector{} }
+// cpuWarmup 是首次采样的最小观察窗口。
+//
+// 面板刚起来时第一屏就要有数字：只读一次 /proc/stat 拿不到差值，所以这里
+// 主动等一小会儿再读第二次，把真实的差值算出来。100ms 足以跨过若干个时钟
+// 节拍（HZ=100 时每 10ms 一个 tick），代价只在进程启动时付一次。
+const cpuWarmup = 100 * time.Millisecond
 
-// Collect 采集一次。CPU 占用需要两次采样之间的差值，
-// 首次调用返回 0（并记录基线），之后的调用才有意义。
+// New 创建采集器，并立刻预热一次 CPU 采样。
+//
+// 为什么要预热：占用率是两次 /proc/stat 的差值，只读一次只能拿到基线，
+// 面板第一屏就会是一格「—」。这里在启动时先读一次、等 cpuWarmup、再读
+// 一次，把真实差值算出来；代价是进程启动慢 100ms，换来第一屏就有数。
+func New() *Collector {
+	c := &Collector{}
+	if runtime.GOOS != "linux" {
+		return c
+	}
+	c.mu.Lock()
+	c.cpuPercentLocked() // 取基线
+	if _, _, ok := cgroupCPU(); ok {
+		c.cgroupPercentLocked() // 容器口径同样要先取基线
+	}
+	c.mu.Unlock()
+
+	time.Sleep(cpuWarmup)
+
+	c.mu.Lock()
+	c.cpuPercentLocked() // 这时才有真实差值
+	if _, _, ok := cgroupCPU(); ok {
+		c.cgroupPercentLocked()
+	}
+	c.mu.Unlock()
+	return c
+}
+
+// Collect 采集一次。CPU 占用需要两次采样之间的差值：New() 里已经预热过，
+// 所以正常情况下第一次调用就带真实读数；只有 /proc/stat 读不到时才返回
+// CPUReady=false，前端据此显示「—」。
 func (c *Collector) Collect() Snapshot {
 	s := Snapshot{
 		Goroutines: runtime.NumGoroutine(),
@@ -156,12 +203,12 @@ func (c *Collector) Collect() Snapshot {
 	c.mu.Lock()
 	if s.Container {
 		if pct, ok := c.cgroupPercentLocked(); ok {
-			s.CPUPct = pct
+			s.CPUPct, s.CPUReady = pct, true
 		} else {
-			s.CPUPct = c.cpuPercentLocked()
+			s.CPUPct, s.CPUReady = c.cpuPercentLocked()
 		}
 	} else {
-		s.CPUPct = c.cpuPercentLocked()
+		s.CPUPct, s.CPUReady = c.cpuPercentLocked()
 	}
 	c.mu.Unlock()
 
@@ -176,82 +223,76 @@ func (c *Collector) Collect() Snapshot {
 func (c *Collector) cgroupPercentLocked() (float64, bool) {
 	usage, cores, ok := cgroupCPU()
 	if !ok {
-		return 0, false
+		return c.cgLastPc, c.cgHave
 	}
 	now := time.Now()
 	if !c.cgPrimed {
 		c.cgLastU, c.cgLastT, c.cgPrimed = usage, now, true
-		return 0, true
+		return 0, false
 	}
 	if usage < c.cgLastU {
 		// 计数回退（容器迁移 / 计数重置），重新取基线
 		c.cgLastU, c.cgLastT = usage, now
-		return 0, true
+		return c.cgLastPc, c.cgHave
 	}
 	dU := float64(usage - c.cgLastU)
 	dT := now.Sub(c.cgLastT).Seconds() * 1e6
-	c.cgLastU, c.cgLastT = usage, now
 	if dT <= 0 {
-		return 0, true
+		// 同一个纳秒内取了两次，沿用上次的数
+		return c.cgLastPc, c.cgHave
 	}
+	c.cgLastU, c.cgLastT = usage, now
 	if cores <= 0 {
 		// 没设 CPU 配额时，用可见核数当分母，口径与真机 /proc/stat 一致
 		cores = float64(runtime.NumCPU())
 	}
 	if cores <= 0 {
-		return 0, true
+		return c.cgLastPc, c.cgHave
 	}
-	pct := dU / (dT * cores) * 100
-	if pct < 0 {
-		pct = 0
-	}
-	if pct > 100 {
-		pct = 100
-	}
+	pct := clampPct(dU / (dT * cores) * 100)
+	c.cgLastPc, c.cgHave = pct, true
 	return pct, true
 }
 
-func (c *Collector) cpuPercentLocked() float64 {
-	f, err := os.Open("/proc/stat")
-	if err != nil {
-		return 0
-	}
-	defer f.Close()
-
-	sc := bufio.NewScanner(f)
-	if !sc.Scan() {
-		return 0
-	}
-	fields := strings.Fields(sc.Text())
-	if len(fields) < 8 || fields[0] != "cpu" {
-		return 0
-	}
-
-	var total, idle uint64
-	for i := 1; i < len(fields); i++ {
-		v, err := strconv.ParseUint(fields[i], 10, 64)
-		if err != nil {
-			return 0
-		}
-		total += v
-		// idle + iowait 视为空闲
-		if i == 4 || i == 5 {
-			idle += v
-		}
+// cpuPercentLocked 用 /proc/stat 的累计节拍算整机占用率。
+//
+// 第二个返回值是「这个数可不可信」：读不到 /proc/stat、或只取了一次基线时
+// 为 false，前端据此显示「—」；算出的是 0%（机器真空闲）时为 true，
+// 前端照实显示 0.0%——空闲不该被画成没数据。
+func (c *Collector) cpuPercentLocked() (float64, bool) {
+	total, idle, ok := readProcStat()
+	if !ok {
+		return c.lastPct, c.havePct
 	}
 
 	if !c.primed {
 		c.lastAll, c.lastIdle, c.primed = total, idle, true
-		return 0
+		return 0, false
+	}
+
+	// 计数回退：CPU 热插拔、迁移到新宿主机后 /proc/stat 会从头计数。
+	// 直接取差会得到一个负的 dAll，这里重新取基线，沿用上一次的读数。
+	if total < c.lastAll || idle < c.lastIdle {
+		c.lastAll, c.lastIdle = total, idle
+		return c.lastPct, c.havePct
 	}
 
 	dAll := float64(total - c.lastAll)
 	dIdle := float64(idle - c.lastIdle)
-	c.lastAll, c.lastIdle = total, idle
+	// 两次采样落在同一个时钟节拍里（间隔小于 10ms、或机器全闲）：
+	// 没有可算的差值，沿用上一次的数，别把卡片打回「—」。
 	if dAll <= 0 {
-		return 0
+		return c.lastPct, c.havePct
 	}
-	pct := (dAll - dIdle) / dAll * 100
+	c.lastAll, c.lastIdle = total, idle
+
+	pct := clampPct((dAll - dIdle) / dAll * 100)
+	c.lastPct, c.havePct = pct, true
+	return pct, true
+}
+
+// clampPct 把占用率压在 0–100 之间。逐核相加的抖动偶尔会算出 100.4%。
+func clampPct(pct float64) float64 {
 	if pct < 0 {
 		return 0
 	}
@@ -259,6 +300,36 @@ func (c *Collector) cpuPercentLocked() float64 {
 		return 100
 	}
 	return pct
+}
+
+// readProcStat 读 /proc/stat 的 cpu 汇总行，返回累计节拍与其中空闲的部分。
+func readProcStat() (total, idle uint64, ok bool) {
+	f, err := os.Open("/proc/stat")
+	if err != nil {
+		return 0, 0, false
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	if !sc.Scan() {
+		return 0, 0, false
+	}
+	fields := strings.Fields(sc.Text())
+	if len(fields) < 8 || fields[0] != "cpu" {
+		return 0, 0, false
+	}
+	for i := 1; i < len(fields); i++ {
+		v, err := strconv.ParseUint(fields[i], 10, 64)
+		if err != nil {
+			return 0, 0, false
+		}
+		total += v
+		// idle + iowait 视为空闲
+		if i == 4 || i == 5 {
+			idle += v
+		}
+	}
+	return total, idle, true
 }
 
 // memStats 是 /proc/meminfo 换算出来的内存三档。单位字节。

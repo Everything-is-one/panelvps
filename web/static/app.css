@@ -467,6 +467,16 @@ table.clients td { vertical-align: middle; }
 .card > table:not([class]) tr:last-child td { border-bottom: 0; }
 .card > table:not([class]) tr:hover td { background: transparent; }
 
+/* 概览「系统环境」里挂在时区/本地时间下面的小字：
+   「现在 22:58:31」和「你的本地 22:58:31」都要弱于主值，否则一眼看过去
+   两行数字抢同一个注意力。单独一行是因为 960 宽下 164px 标签列剩下的
+   空间放不下「时区名 + 偏移 + 时刻」，硬挤会折成两行还更难读。 */
+.tz-now, .tz-mine {
+  display: block; margin-top: 3px;
+  color: var(--muted-2); font-size: 12px; font-weight: 400;
+  letter-spacing: .02em; font-variant-numeric: tabular-nums;
+}
+
 /* ---------- 徽标、提示 ---------- */
 
 .badge {

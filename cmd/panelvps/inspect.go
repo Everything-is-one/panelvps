@@ -34,7 +34,7 @@ import (
 // 「一次性 CLI 调用」。
 var knownSubcommands = map[string]bool{
 	"menu": true, "serve": true, "version": true, "info": true, "check": true,
-	"init": true, "reset-password": true, "relay": true,
+	"init": true, "reset-password": true, "relay": true, "app": true,
 }
 
 // runCheck 只回答一个问题：这份配置能不能启动。
