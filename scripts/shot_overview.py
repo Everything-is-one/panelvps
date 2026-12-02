@@ -19,7 +19,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from playwright.sync_api import sync_playwright
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web", "static")
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".workbuddy", "shot", "overview-0421")
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".workbuddy", "shot", "overview-0421b")
 
 MODE = {"ready": True}
 
@@ -39,13 +39,18 @@ METRICS = {
 
 def info():
     now = time.time()
+    # "same" 模拟服务器与浏览器同一时区（UTC+8）：这时「与你的时差」那一行不该出现。
+    if MODE.get("tz") == "same":
+        tz_name, tz_off = "Asia/Shanghai", 28800
+    else:
+        tz_name, tz_off = "Etc/UTC", 0
     return {
         "os": {"hostname": "hopeai", "distro": "Debian GNU/Linux 12 (bookworm)",
                "kernel": "6.1.0-31-amd64", "arch": "x86_64", "cpu_cores": 1},
         "cgroup": 2,
-        "timezone": "Etc/UTC",
-        "tz_offset_sec": 0,
-        "local_time": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now)),
+        "timezone": tz_name,
+        "tz_offset_sec": tz_off,
+        "local_time": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now + tz_off)),
         "unix": int(now),
         "metrics": METRICS,
         "panel": {"version": "0.4.21", "listen": "127.0.0.1:20873", "loopback": True,
@@ -119,6 +124,13 @@ def main():
         pg.evaluate("renderApp('overview')")
         pg.wait_for_timeout(1200)
         shoot(pg, "noready", 1440)
+
+        # 同一时区：不该有「与你的时差」这一行
+        MODE["ready"] = True
+        MODE["tz"] = "same"
+        pg.evaluate("renderApp('overview')")
+        pg.wait_for_timeout(1200)
+        shoot(pg, "sametz", 1440)
         b.close()
     srv.shutdown()
 

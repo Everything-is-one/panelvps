@@ -1077,14 +1077,15 @@ function renderOverviewView(root) {
           : tzName + "（" + fmtUTCOffset(d.tz_offset_sec) + "）");
       // 服务器时区偏移（秒）。拿不到时退回浏览器偏移，至少不会算出离谱的时间。
       const srvOff = hasOffset ? d.tz_offset_sec : -new Date().getTimezoneOffset() * 60;
-      // 「你的本地」与服务器是否同一时区：不同才需要并排显示，同一条就没什么可对照的。
-      const offDiffers = Math.abs(srvOff - (-new Date().getTimezoneOffset() * 60)) >= 60;
+      // 与浏览器时区的差：负数是服务器更早，正数是更晚。差值不足 1 分钟就当同一时区，
+      // 不值得单独占一行行。
+      const offDiff = srvOff - (-new Date().getTimezoneOffset() * 60);
+      const offDiffers = Math.abs(offDiff) >= 60;
 
       // 服务器时间每秒走一格：用「服务器时刻 - 本机时刻」的差值校正，并按
-      // 服务器时区换算墙钟（见 serverWall）。时区行里的「现在」和本地时间
-      // 行走同一个数字，省得两处对不上。
+      // 服务器时区换算墙钟（见 serverWall）。整张表里服务器时刻只写一处，
+      // 免得两行写着同一个数还互相对不上。
       const tzNow = el("span", { class: "tz-now mono" });
-      const clock = el("td", { class: "mono" });
       const rows = [
         ["主机名", o.hostname],
         ["发行版", o.distro],
@@ -1096,35 +1097,35 @@ function renderOverviewView(root) {
       sysBody.replaceChildren.apply(sysBody, rows.map(([k, v]) =>
         el("tr", {}, [el("th", { text: k }), el("td", { class: "mono", text: String(v || "-") })])));
 
-      // 时区行：名字 + 偏移 + 服务器现在几点。
-      // 只写「Asia/Shanghai（UTC+08:00）」时，要拿日志时间戳对照还得自己换算；
-      // 把当前时刻直接摆在旁边，一眼就能和自己的表对上。
+      // 时区行：名字 + 偏移 + 服务器现在几点（带日期，日志时间戳直接对着看）。
       const tzCell = el("td", {}, [el("span", { class: "mono", text: tzText }), tzNow]);
       sysBody.appendChild(el("tr", {}, [el("th", { text: "时区" }), tzCell]));
 
-      // 时间行单独插，之后只改文本不再重建表格
-      sysBody.appendChild(el("tr", {}, [el("th", { text: "本地时间" }), clock]));
+      // 时差单独一行：服务器比你快多少 / 慢多少，后面跟本机此刻的钟作参照。
+      // 同一时区就没什么可说的，这一行不插。
+      const diffMine = offDiffers ? el("span", { class: "tz-mine" }) : null;
+      if (offDiffers) {
+        const diffCell = el("td", { class: "mono", text: fmtOffsetDiff(offDiff) });
+        diffCell.appendChild(diffMine);
+        sysBody.appendChild(el("tr", {}, [el("th", { text: "与你的时差" }), diffCell]));
+      }
+
       if (typeof d.unix === "number" && d.unix > 0) {
         const drift = d.unix * 1000 - Date.now();
         const tick = () => {
           if (!alive()) { clearInterval(clockTimer); return; }
           const w = serverWall(drift, srvOff);
-          tzNow.textContent = "现在 " + w.time;
-          clock.replaceChildren(document.createTextNode(w.date + " " + w.time));
-          if (offDiffers) {
-            // 时区不同才有意义：把「你的本地」摆在后面，差值写清楚，
-            // 免得看到一个 22:58 就以为服务器也是这个点。
-            clock.appendChild(el("span", { class: "tz-mine", text: "你的本地 " + fmtHMSText(new Date()) }));
-          }
+          tzNow.textContent = "现在 " + w.date + " " + w.time;
+          if (offDiffers) diffMine.textContent = "你的本地 " + fmtHMSText(new Date());
         };
         tick();
         if (clockTimer) clearInterval(clockTimer);
         clockTimer = setInterval(tick, 1000);
       } else if (d.local_time) {
-        tzNow.textContent = "现在 " + String(d.local_time).slice(-8);
-        clock.textContent = d.local_time;
+        tzNow.textContent = "现在 " + d.local_time;
+        if (offDiffers) diffMine.textContent = "你的本地 " + fmtHMSText(new Date());
       } else {
-        clock.textContent = "-";
+        tzNow.textContent = "-";
       }
     } catch (e) {
       if (!alive() || isCancel(e)) return;
@@ -2029,13 +2030,6 @@ function fmtTime(s) {
     " " + p(d.getHours()) + ":" + p(d.getMinutes());
 }
 
-// fmtClock 把 Date 打成「YYYY-MM-DD HH:MM:SS」（按浏览器时区）。
-function fmtClock(d) {
-  const p = (n) => String(n).padStart(2, "0");
-  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) +
-    " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
-}
-
 // fmtHMSText 只取「HH:MM:SS」，用于并排显示用户自己的本地时刻。
 function fmtHMSText(d) {
   const p = (n) => String(n).padStart(2, "0");
@@ -2065,6 +2059,19 @@ function fmtUTCOffset(sec) {
   const h = Math.floor(abs / 3600);
   const m = Math.floor((abs % 3600) / 60);
   return "UTC" + sign + String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0");
+}
+
+// fmtOffsetDiff 把「服务器偏移 - 本机偏移」打成「慢 8 小时」这种人话。
+// 只写 UTC+00:00 还得自己相减，直接给方向和差值，一眼就知道日志上的时间
+// 该往哪边调。半小时时区（UTC+05:30）也能说清，不是整天数。
+function fmtOffsetDiff(diffSec) {
+  const abs = Math.abs(diffSec);
+  if (abs < 60) return "基本一致";
+  let h = Math.floor(abs / 3600);
+  let m = Math.round((abs % 3600) / 60);
+  if (m === 60) { h += 1; m = 0; }
+  const span = [h ? h + " 小时" : "", m ? m + " 分" : ""].filter(Boolean).join(" ");
+  return (diffSec < 0 ? "慢 " : "快 ") + span;
 }
 
 function simpleTable(headers, rows) {
